@@ -8,8 +8,9 @@ from typing import List, Dict, Any, Optional
 from datetime import datetime, date
 from decimal import Decimal
 
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.prompts import ChatPromptTemplate
+from google.genai import types
+
+from utils.gemini import get_gemini_client
 
 from .config import RESPONSE_FORMAT_PROMPT, LLM_MODEL
 
@@ -18,13 +19,6 @@ logger = logging.getLogger(__name__)
 
 class ResponseFormatter:
     """Formats query results into natural language."""
-
-    def __init__(self):
-        self.llm = ChatGoogleGenerativeAI(
-            model=LLM_MODEL,
-            temperature=0.3,
-        )
-        self.prompt = ChatPromptTemplate.from_template(RESPONSE_FORMAT_PROMPT)
 
     async def format(
         self,
@@ -51,13 +45,19 @@ class ResponseFormatter:
             serializable_results = self._make_serializable(results[:20])
             results_json = json.dumps(serializable_results, indent=2, ensure_ascii=False)
 
-            prompt_value = self.prompt.format(
+            prompt = RESPONSE_FORMAT_PROMPT.format(
                 question=question,
                 results=results_json,
             )
 
-            response = await self.llm.ainvoke(prompt_value)
-            formatted = response.content.strip()
+            response = await get_gemini_client().aio.models.generate_content(
+                model=LLM_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.3),
+            )
+            formatted = (response.text or "").strip()
+            if not formatted:
+                return self._fallback_format(results, question)
 
             if len(results) > 20:
                 formatted += f"\n\n(Showing first 20 of {len(results)} results)"

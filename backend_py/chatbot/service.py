@@ -6,13 +6,17 @@ import logging
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field
 
+from config.settings import local_now
+
 from .intent_detector import IntentDetector, IntentType
-from .query_generator import QueryGenerator
-from .security import SecurityValidator
+from .query_planner import QueryPlanner
+from .query_spec import build_query
 from .query_executor import QueryExecutor
 from .response_formatter import ResponseFormatter
 
 logger = logging.getLogger(__name__)
+
+MAX_MESSAGE_LENGTH = 1000
 
 
 @dataclass
@@ -24,7 +28,6 @@ class ChatResponse:
     should_log_expense: bool = False
     data: Optional[List[Dict[str, Any]]] = None
     error: Optional[str] = None
-    sql: Optional[str] = None
 
 
 class ChatbotService:
@@ -41,8 +44,7 @@ class ChatbotService:
 
     def __init__(self, neon_client=None):
         self.intent_detector = IntentDetector()
-        self.query_generator = QueryGenerator()
-        self.security = SecurityValidator()
+        self.planner = QueryPlanner()
         self.formatter = ResponseFormatter()
 
         if neon_client:
@@ -87,13 +89,11 @@ class ChatbotService:
         text = text.strip()
         logger.info(f"Processing message for user {user_id[:8]}...")
 
-        is_valid, error = self.security.validate_input(text)
-        if not is_valid:
-            logger.warning(f"Input validation failed: {error}")
+        if len(text) > MAX_MESSAGE_LENGTH:
             return ChatResponse(
-                answer="I couldn't process that message. Please try rephrasing.",
+                answer="That message is too long. Please try a shorter one.",
                 intent="unknown",
-                error=error,
+                error="Message too long",
             )
 
         intent = self.intent_detector.detect(text, history)
@@ -130,35 +130,23 @@ class ChatbotService:
     ) -> ChatResponse:
         """Handle a query intent."""
         try:
-            sql = await self.query_generator.generate(question, history)
-
-            if not sql:
-                return ChatResponse(
-                    answer="I couldn't understand your question. Could you try rephrasing it?",
-                    intent="query",
-                    error="Failed to generate query",
-                )
-
-            is_valid, error = self.security.validate_sql(sql, user_id)
-            if not is_valid:
-                logger.warning(f"SQL validation failed: {error}")
-                return ChatResponse(
-                    answer="I couldn't process that query safely. Please try a different question.",
-                    intent="query",
-                    error=error,
-                )
-
             executor = self._get_executor()
-            results = await executor.execute(sql, user_id)
+            today = local_now().date()
+            spec = await self.planner.plan(
+                question, await executor.category_names(user_id), today, history
+            )
+            if spec.operation == "unsupported":
+                return ChatResponse(
+                    answer="I can only answer questions about your expenses, income and budgets. "
+                    "Could you rephrase it?",
+                    intent="query",
+                )
 
+            sql, args = build_query(spec, user_id, today)
+            results = await executor.execute(sql, args)
             answer = await self.formatter.format(results, question)
 
-            return ChatResponse(
-                answer=answer,
-                intent="query",
-                data=results,
-                sql=sql,
-            )
+            return ChatResponse(answer=answer, intent="query", data=results)
 
         except TimeoutError:
             return ChatResponse(
@@ -166,12 +154,12 @@ class ChatbotService:
                 intent="query",
                 error="Query timeout",
             )
-        except Exception as e:
-            logger.error(f"Error processing query: {e}")
+        except Exception:
+            logger.exception("Error processing query")
             return ChatResponse(
                 answer="Sorry, I encountered an error processing your request. Please try again.",
                 intent="query",
-                error=str(e),
+                error="Query failed",
             )
 
 

@@ -41,7 +41,10 @@ class NeonConfig:
         return self._pool
     
     async def get_read_only_pool(self) -> asyncpg.Pool:
-        """Get or create read-only connection pool for chatbot queries."""
+        """Separate small pool for chatbot queries.
+
+        Read-only is enforced by QueryExecutor on each transaction, not here.
+        """
         if self._read_only_pool is None:
             try:
                 self._read_only_pool = await asyncpg.create_pool(
@@ -50,8 +53,7 @@ class NeonConfig:
                     max_size=5,
                     command_timeout=10,
                     max_queries=10000,
-                    max_inactive_connection_lifetime=300.0,
-                    server_settings={'default_transaction_read_only': 'true'}
+                    max_inactive_connection_lifetime=300.0
                 )
                 logger.info("Read-only database connection pool created")
             except Exception as e:
