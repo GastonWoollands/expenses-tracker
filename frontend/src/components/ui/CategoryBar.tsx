@@ -129,7 +129,7 @@ const CategoryBar: React.FC<CategoryBarProps> = ({
                         </span>
                       </div>
                       <span className="text-fg font-light ml-3 flex-shrink-0">
-                        {formatCurrency(expense.amount)}
+                        {formatCurrency(expense.amount, expense.currency)}
                       </span>
                     </div>
                   ))}

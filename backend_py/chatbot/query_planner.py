@@ -12,7 +12,7 @@ from google.genai import types
 from utils.gemini import get_gemini_client
 
 from .config import LLM_MODEL, QUERY_PLANNER_PROMPT
-from .query_spec import QuerySpec
+from .query_spec import QuerySpec, UnsupportedQuestion
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +42,15 @@ class QueryPlanner:
             ),
         )
         spec = QuerySpec.model_validate_json(response.text or "")
-        # A category the user does not have would silently match nothing.
-        known = {name.lower(): name for name in categories}
-        requested = spec.categories
-        spec.categories = [known[c.lower()] for c in requested if c.lower() in known]
-        if requested and not spec.categories:
-            logger.warning("Planner returned only unknown categories")
-            spec.operation = "unsupported"
+        # Names may differ only in case ("Food" and "food"): match every spelling.
+        spellings: Dict[str, List[str]] = {}
+        for name in categories:
+            spellings.setdefault(name.lower(), []).append(name)
+        unknown = [c for c in spec.categories if c.lower() not in spellings]
+        if unknown:
+            # Leaving it out would present a partial figure as the full answer.
+            raise UnsupportedQuestion(f"You don't have a category called {', '.join(unknown)}.")
+        requested = dict.fromkeys(c.lower() for c in spec.categories)
+        spec.categories = [name for key in requested for name in spellings[key]]
         logger.info("Planned query: operation=%s", spec.operation)
         return spec

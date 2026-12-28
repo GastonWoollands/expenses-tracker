@@ -10,12 +10,18 @@ from typing import Any, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field
 
+from config.settings import DEFAULT_CURRENCY
+
 MAX_ROWS = 100
 
 Operation = Literal[
     "total", "count", "average", "list", "by_category", "by_month",
     "budget_status", "monthly_income", "unsupported",
 ]
+
+
+class UnsupportedQuestion(ValueError):
+    """The question cannot be answered. The message is shown to the user."""
 
 
 class QuerySpec(BaseModel):
@@ -25,9 +31,12 @@ class QuerySpec(BaseModel):
     date_to: Optional[date] = Field(None, description="Last day included, YYYY-MM-DD")
     categories: List[str] = Field(default_factory=list, description="Exact names from the list")
     text: Optional[str] = Field(None, description="Word to look for in the description")
-    min_amount: Optional[float] = None
-    max_amount: Optional[float] = None
+    over_amount: Optional[float] = Field(None, description="Strictly more than")
+    under_amount: Optional[float] = Field(None, description="Strictly less than")
+    min_amount: Optional[float] = Field(None, description="At least, this amount included")
+    max_amount: Optional[float] = Field(None, description="At most, this amount included")
     order_by: Literal["date", "amount"] = "date"
+    direction: Literal["desc", "asc"] = Field("desc", description="asc: oldest or smallest first")
     limit: int = 50
 
 
@@ -44,12 +53,24 @@ def _like(text: str) -> str:
     return f"%{escaped}%"
 
 
+def _budget_month(spec: QuerySpec, today: date) -> Tuple[date, date]:
+    """First day of the requested month and of the next one. Budgets are monthly in the app."""
+    first = (spec.date_from or spec.date_to or today).replace(day=1)
+    following = (first + timedelta(days=32)).replace(day=1)
+    if spec.date_to and not first <= spec.date_to < following:
+        raise UnsupportedQuestion("I can only check budgets one month at a time.")
+    return first, following
+
+
 def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[Any]]:
     """Return (sql, args). `$1` is always the user id."""
     if not user_id:
         raise ValueError("user_id is required")
     if spec.operation == "unsupported":
-        raise ValueError("unsupported question")
+        raise UnsupportedQuestion(
+            "I can only answer questions about your expenses, income and budgets. "
+            "Could you rephrase it?"
+        )
 
     args = _Args([user_id])
 
@@ -57,20 +78,23 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
         return "SELECT monthly_income, currency FROM user_income WHERE user_id = $1", list(args)
 
     if spec.operation == "budget_status":
-        start = args.bind(today.replace(day=1))
-        end = args.bind(today + timedelta(days=1))
+        # The whole month, like the web app: fixed expenses are recorded ahead of their day.
+        first, following = _budget_month(spec, today)
+        start, end = args.bind(first), args.bind(following)
+        default_currency = args.bind(DEFAULT_CURRENCY)
         category = (
             f" AND c.name = ANY({args.bind(spec.categories)}::text[])" if spec.categories else ""
         )
         return (
-            "SELECT c.name AS category, b.amount AS budget, b.period, "
-            "COALESCE(SUM(t.amount), 0) AS spent_this_month "
+            f"SELECT {start}::date AS month, c.name AS category, b.amount AS budget, b.period, "
+            f"COALESCE(t.currency, {default_currency}::text) AS currency, "
+            "COALESCE(SUM(t.amount), 0) AS spent "
             "FROM budgets b JOIN categories c ON c.id = b.category_id "
             "LEFT JOIN transactions t ON t.category_id = b.category_id "
             "AND t.user_id = b.user_id AND t.type = 'expense' "
-            f"AND t.occurred_at >= {start} AND t.occurred_at < {end} "
+            f"AND t.occurred_at >= {start}::date AND t.occurred_at < {end}::date "
             f"WHERE b.user_id = $1{category} "
-            "GROUP BY c.name, b.amount, b.period ORDER BY c.name",
+            "GROUP BY c.name, b.amount, b.period, t.currency ORDER BY c.name",
             list(args),
         )
 
@@ -84,28 +108,33 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
         where.append(f"c.name = ANY({args.bind(spec.categories)}::text[])")
     if spec.text and spec.text.strip():
         where.append(f"t.description ILIKE {args.bind(_like(spec.text.strip()))}")
-    if spec.min_amount is not None:
-        where.append(f"t.amount >= {args.bind(spec.min_amount)}::float8")
-    if spec.max_amount is not None:
-        where.append(f"t.amount <= {args.bind(spec.max_amount)}::float8")
+    for operator, amount in (
+        (">", spec.over_amount), ("<", spec.under_amount),
+        (">=", spec.min_amount), ("<=", spec.max_amount),
+    ):
+        if amount is not None:
+            where.append(f"t.amount {operator} {args.bind(amount)}::float8")
 
     source = (
         "FROM transactions t LEFT JOIN categories c ON c.id = t.category_id "
         f"WHERE {' AND '.join(where)}"
     )
-    limit = args.bind(max(1, min(spec.limit, MAX_ROWS)))
+    # Only lists and rankings may be cut short; cutting other rows would hide a currency or a month.
+    ranked = spec.operation in ("list", "by_category")
+    limit = args.bind(max(1, min(spec.limit, MAX_ROWS)) if ranked else MAX_ROWS)
+    direction = "ASC" if spec.direction == "asc" else "DESC"
 
     # Amounts in different currencies are never added together.
     if spec.operation == "list":
-        order = "t.amount DESC" if spec.order_by == "amount" else "t.occurred_at DESC"
+        column = "t.amount" if spec.order_by == "amount" else "t.occurred_at"
         sql = (
             "SELECT t.occurred_at, t.amount, t.currency, t.description, c.name AS category "
-            f"{source} ORDER BY {order}, t.created_at DESC LIMIT {limit}"
+            f"{source} ORDER BY {column} {direction}, t.created_at {direction} LIMIT {limit}"
         )
     elif spec.operation == "by_category":
         sql = (
             "SELECT c.name AS category, t.currency, SUM(t.amount) AS total, COUNT(*) AS count "
-            f"{source} GROUP BY c.name, t.currency ORDER BY total DESC LIMIT {limit}"
+            f"{source} GROUP BY c.name, t.currency ORDER BY total {direction} LIMIT {limit}"
         )
     elif spec.operation == "by_month":
         sql = (
@@ -113,8 +142,9 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
             "SUM(t.amount) AS total, COUNT(*) AS count "
             f"{source} GROUP BY 1, t.currency ORDER BY month DESC LIMIT {limit}"
         )
+    elif spec.operation == "count":
+        sql = f"SELECT COUNT(*) AS count {source} LIMIT {limit}"
     else:
-        value = {"total": "SUM(t.amount) AS total", "average": "AVG(t.amount) AS average",
-                 "count": "COUNT(*) AS count"}[spec.operation]
+        value = {"total": "SUM(t.amount) AS total", "average": "AVG(t.amount) AS average"}[spec.operation]
         sql = f"SELECT t.currency, {value} {source} GROUP BY t.currency LIMIT {limit}"
     return sql, list(args)

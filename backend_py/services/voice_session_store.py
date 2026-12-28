@@ -3,7 +3,7 @@ In-memory store for pending voice expense confirmations.
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from config.transcription import VOICE_CONFIRMATION_TTL_SECONDS, AFFIRMATIVE_REPLIES
@@ -16,6 +16,7 @@ class PendingVoiceExpense:
     normalized_text: str
     avg_logprob: Optional[float]
     created_at: datetime
+    sent_on: date  # local day of the voice note, not of its confirmation
 
 
 class VoiceSessionStore:

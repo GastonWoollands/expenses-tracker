@@ -10,7 +10,7 @@ from config.settings import local_now
 
 from .intent_detector import IntentDetector, IntentType
 from .query_planner import QueryPlanner
-from .query_spec import build_query
+from .query_spec import UnsupportedQuestion, build_query
 from .query_executor import QueryExecutor
 from .response_formatter import ResponseFormatter
 
@@ -28,6 +28,11 @@ class ChatResponse:
     should_log_expense: bool = False
     data: Optional[List[Dict[str, Any]]] = None
     error: Optional[str] = None
+
+    @property
+    def is_final(self) -> bool:
+        """The answer is all there is to send: do not go on to log an expense."""
+        return self.intent in ("query", "greeting") or self.error is not None
 
 
 class ChatbotService:
@@ -96,7 +101,7 @@ class ChatbotService:
                 error="Message too long",
             )
 
-        intent = self.intent_detector.detect(text, history)
+        intent = self.intent_detector.detect(text)
         logger.info(f"Detected intent: {intent}")
 
         if intent == "greeting":
@@ -135,19 +140,14 @@ class ChatbotService:
             spec = await self.planner.plan(
                 question, await executor.category_names(user_id), today, history
             )
-            if spec.operation == "unsupported":
-                return ChatResponse(
-                    answer="I can only answer questions about your expenses, income and budgets. "
-                    "Could you rephrase it?",
-                    intent="query",
-                )
-
             sql, args = build_query(spec, user_id, today)
             results = await executor.execute(sql, args)
             answer = await self.formatter.format(results, question)
 
             return ChatResponse(answer=answer, intent="query", data=results)
 
+        except UnsupportedQuestion as e:
+            return ChatResponse(answer=str(e), intent="query")
         except TimeoutError:
             return ChatResponse(
                 answer="The query took too long. Please try a simpler question.",

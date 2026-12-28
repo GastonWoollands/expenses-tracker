@@ -121,11 +121,50 @@ def test_typical_messages_are_expenses(text):
     assert IntentDetector().detect(text) == "expense"
 
 
+@pytest.mark.parametrize("text, intent", [
+    ("Pagué la luz de este mes 60", "expense"), ("60 total cena con amigos", "expense"),
+    ("gastado 12 total", "expense"), ("Pagado 20 de regalo a Fernando este mes", "expense"),
+    ("gaste 20 en cena el 24 de diciembre", "expense"), ("gimnasio 3 meses 90", "expense"),
+    ("gastos de más de 50€", "query"), ("mostrame gastos del 24 de diciembre", "query"),
+    ("cuánto gasté en los últimos 3 meses", "query"), ("total 2026", "query"), ("¿gasté más de 100 en comida?", "query")])
+def test_amount_without_question_wording_is_an_expense(text, intent):
+    assert IntentDetector().detect(text) == intent
+
+
 # Known gaps of the regex detector. Phase 2 replaces it; strict makes a fix show up here.
 @pytest.mark.xfail(strict=True, reason="regex intent detection, replaced in phase 2")
 @pytest.mark.parametrize("text, intent", [
-    ("Pagué la luz de este mes 60", "expense"), ("60 total cena con amigos", "expense"),
-    ("gastos de más de 50€", "query"), ("mostrame gastos del 24 de diciembre", "query"),
     ("borra el último gasto", "edit"), ("no, eran 25", "edit"), ("cobré 2000 de sueldo", "income")])
 def test_known_intent_gaps(text, intent):
     assert IntentDetector().detect(text) == intent
+
+
+@pytest.mark.parametrize("model_date, expected", [
+    ("2026-17-05", datetime(2026, 12, 10)), ("2026-02-30", datetime(2026, 12, 10)), (None, datetime(2026, 12, 10)),
+    ("2026-12-01T10:00:00", datetime(2026, 12, 1))])
+def test_impossible_date_does_not_lose_the_expense(service, monkeypatch, model_date, expected):
+    monkeypatch.setattr(module, "classify_expense_llm", lambda text, today: {
+        "category": "Food", "amount": 30, "datetime": model_date, "description": "super"})
+    service.client = meta(200, {})
+    send(service, "gaste 30 en super", 2026, 12, 10, 12, 0)
+    assert [e.date for e, _ in service.saved] == [expected]
+
+
+def test_too_long_question_is_answered_and_never_saved(service):
+    replies = []
+
+    async def reply(number, text):
+        replies.append(text)
+
+    service.send_whatsapp_reply = reply
+    send(service, "cuánto gasté 5 " + "a" * 1000, 2026, 12, 10, 12, 0)
+    assert service.saved == [] and "too long" in replies[0]
+
+
+def test_voice_note_confirmed_after_midnight_keeps_its_day(service):
+    service.client = meta(200, {})
+    module.voice_session_store.set_pending("34600000000", module.PendingVoiceExpense(
+        user_id="user-1", raw_transcription="gasté 20 en taxi", normalized_text="gasté 20 en taxi",
+        avg_logprob=None, created_at=datetime.now(), sent_on=date(2026, 12, 31)))
+    send(service, "sí", 2027, 1, 1, 0, 3)
+    assert service.saved[0][0].date == datetime(2026, 12, 31)

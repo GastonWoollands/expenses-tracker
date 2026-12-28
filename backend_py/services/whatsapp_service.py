@@ -29,6 +29,14 @@ processed_messages = set()
 message_timestamps = defaultdict(list)
 
 
+def parse_expense_date(value: Any, fallback: date) -> date:
+    """Date given by the model, or `fallback` if it is missing or does not exist."""
+    try:
+        return date.fromisoformat(value[:10])
+    except (TypeError, ValueError):
+        return fallback
+
+
 class WhatsAppService:
     """Service for WhatsApp message processing and expense saving"""
 
@@ -116,12 +124,12 @@ class WhatsAppService:
         user_id: str,
         category: str,
         amount: float,
-        date_str: str,
+        spent_on: date,
         description: str,
     ) -> Any:
         try:
             # Local calendar date at 00:00, the same convention the web app uses.
-            expense_date = datetime.strptime(date_str[:10], "%Y-%m-%d")
+            expense_date = datetime.combine(spent_on, datetime.min.time())
 
             expense_data = ExpenseCreate(
                 amount=float(amount),
@@ -177,7 +185,6 @@ class WhatsAppService:
         user_id: str,
         message_text: str,
         pending: PendingVoiceExpense,
-        sent_on: date,
     ) -> None:
         if is_affirmative_reply(message_text):
             final_text = pending.normalized_text
@@ -185,9 +192,11 @@ class WhatsAppService:
             final_text = message_text.strip()
 
         voice_session_store.clear(from_number)
-        await self._process_expense_text(from_number, user_id, final_text, sent_on)
+        await self._process_expense_text(from_number, user_id, final_text, pending.sent_on)
 
-    async def _process_voice_message(self, from_number: str, user_id: str, message: dict) -> None:
+    async def _process_voice_message(
+        self, from_number: str, user_id: str, message: dict, sent_on: date
+    ) -> None:
         message_type = message.get("type")
         audio_obj = message.get("audio") or message.get("voice")
         if not audio_obj:
@@ -228,11 +237,7 @@ class WhatsAppService:
             chatbot = get_chatbot_service()
             chatbot_response = await chatbot.process_message(normalized_text, user_id)
 
-            if chatbot_response.intent == "query":
-                await self.send_whatsapp_reply(from_number, chatbot_response.answer)
-                return
-
-            if chatbot_response.intent == "greeting":
+            if chatbot_response.is_final:
                 await self.send_whatsapp_reply(from_number, chatbot_response.answer)
                 return
 
@@ -245,6 +250,7 @@ class WhatsAppService:
                         normalized_text=normalized_text,
                         avg_logprob=transcription.avg_logprob,
                         created_at=datetime.now(),
+                        sent_on=sent_on,
                     ),
                 )
                 await self.send_whatsapp_reply(
@@ -256,7 +262,7 @@ class WhatsAppService:
                 return
 
             await self._process_expense_text(
-                from_number, user_id, normalized_text, local_date_from_epoch(message.get("timestamp"))
+                from_number, user_id, normalized_text, sent_on
             )
 
         except Exception as e:
@@ -274,11 +280,7 @@ class WhatsAppService:
         chatbot = get_chatbot_service()
         chatbot_response = await chatbot.process_message(message_text, user_id)
 
-        if chatbot_response.intent == "query":
-            await self.send_whatsapp_reply(from_number, chatbot_response.answer)
-            return
-
-        if chatbot_response.intent == "greeting":
+        if chatbot_response.is_final:
             await self.send_whatsapp_reply(from_number, chatbot_response.answer)
             return
 
@@ -294,17 +296,7 @@ class WhatsAppService:
 
         category = result["category"]
         amount = result["amount"]
-        dt = result.get("datetime")
-
-        if not (
-            dt
-            and isinstance(dt, str)
-            and len(dt) >= 10
-            and dt[:4].isdigit()
-            and dt[5:7].isdigit()
-            and dt[8:10].isdigit()
-        ):
-            dt = sent_on.isoformat()
+        spent_on = parse_expense_date(result.get("datetime"), fallback=sent_on)
 
         description = result.get("description") or message_text
 
@@ -322,8 +314,8 @@ class WhatsAppService:
             return
 
         try:
-            await self.save_expense_to_neon(user_id, category, amount, dt, description)
-            logger.info("Expense saved: %s - %s - %s - %s", category, amount, dt, description)
+            await self.save_expense_to_neon(user_id, category, amount, spent_on, description)
+            logger.info("Expense saved: %s - %s - %s - %s", category, amount, spent_on, description)
 
             amount_str = f"{float(amount):.2f}"
             desc = (description or "-").strip()
@@ -334,7 +326,7 @@ class WhatsAppService:
                 "Expense saved!\n"
                 f"- Category: {category}\n"
                 f"- Amount: {amount_str}\n"
-                f"- Date: {dt}\n"
+                f"- Date: {spent_on}\n"
                 f"- Description: {desc}"
             )
             await self.send_whatsapp_reply(from_number, confirmation_msg)
@@ -372,7 +364,7 @@ class WhatsAppService:
                 pending = voice_session_store.get_pending(from_number)
                 if pending:
                     await self._handle_pending_confirmation(
-                        from_number, user_id, message_text, pending, sent_on
+                        from_number, user_id, message_text, pending
                     )
                     return
 
@@ -381,7 +373,7 @@ class WhatsAppService:
                 return
 
             if message_type in ("audio", "voice"):
-                await self._process_voice_message(from_number, user_id, message)
+                await self._process_voice_message(from_number, user_id, message, sent_on)
                 return
 
             logger.info("Ignoring unsupported message type: %s", message_type)

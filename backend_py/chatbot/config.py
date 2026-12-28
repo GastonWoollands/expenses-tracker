@@ -14,7 +14,7 @@ Today is {today} ({weekday}). The user's categories are: {categories}
 operation:
 - total / count / average: a single figure. "list": the individual transactions.
 - by_category: split or ranking by category. by_month: evolution or comparison between months.
-- budget_status: budgets. monthly_income: expected or configured monthly income.
+- budget_status: budgets, for one month; set the dates if it is not the current one. monthly_income: expected or configured monthly income.
 - unsupported: anything that is not a question about their finances.
 
 Rules:
@@ -24,9 +24,12 @@ Rules:
 - To compare two months use by_month covering both.
 - categories: only exact names from the list, when the user means that category. For a shop, product or
   concept that is not a category (e.g. "supermercado", "gas", "Uber") use text with its singular stem
-  and leave categories empty.
+  and leave categories empty. Never put in categories a name that is not in the list.
 - "este gasto", "lo mismo", "esos": resolve them from the history.
-- "más de 50" -> min_amount; "menos de 50" -> max_amount; "los mayores" -> list ordered by amount.
+- "más de 50" -> over_amount; "menos de 50" -> under_amount; "al menos 50", "desde 50" -> min_amount;
+  "como máximo 50", "hasta 50" -> max_amount.
+- "el más caro" -> list, order_by amount, limit 1. "el más barato" -> the same with direction asc.
+  "el primero" -> list, order_by date, direction asc, limit 1.
 """
 
 RESPONSE_FORMAT_PROMPT = """You are a helpful assistant that formats expense query results into natural, conversational responses.

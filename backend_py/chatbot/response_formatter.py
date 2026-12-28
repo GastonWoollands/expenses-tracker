@@ -10,11 +10,20 @@ from decimal import Decimal
 
 from google.genai import types
 
+from config.settings import DEFAULT_CURRENCY
 from utils.gemini import get_gemini_client
 
 from .config import RESPONSE_FORMAT_PROMPT, LLM_MODEL
 
 logger = logging.getLogger(__name__)
+
+SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£"}
+
+
+def format_amount(value: Any, currency: Optional[str] = None) -> str:
+    currency = currency or DEFAULT_CURRENCY
+    symbol = SYMBOLS.get(currency)
+    return f"{symbol}{float(value):,.2f}" if symbol else f"{float(value):,.2f} {currency}"
 
 
 class ResponseFormatter:
@@ -38,8 +47,9 @@ class ResponseFormatter:
         if not results:
             return self._empty_response(question)
 
-        if len(results) == 1 and len(results[0]) == 1:
-            return self._format_single_value(results[0], question)
+        figure = self._format_figure(results)
+        if figure:
+            return figure
 
         try:
             serializable_results = self._make_serializable(results[:20])
@@ -80,24 +90,16 @@ class ResponseFormatter:
 
         return "I couldn't find any data matching your question."
 
-    def _format_single_value(self, result: Dict[str, Any], question: str) -> str:
-        """Format a single aggregated value."""
-        key = list(result.keys())[0]
-        value = result[key]
-
-        if value is None:
-            return "No data found for your query."
-
-        if isinstance(value, (int, float, Decimal)):
-            if any(word in key.lower() for word in ["amount", "total", "sum", "spent"]):
-                return f"€{float(value):.2f}"
-            if any(word in key.lower() for word in ["count", "number"]):
-                return f"{int(value)} transactions"
-            if any(word in key.lower() for word in ["average", "avg"]):
-                return f"€{float(value):.2f} on average"
-            return str(value)
-
-        return str(value)
+    def _format_figure(self, results: List[Dict[str, Any]]) -> Optional[str]:
+        """Format a plain figure (one row per currency) without calling the LLM."""
+        fields = set(results[0]) - {"currency"}
+        if fields == {"count"}:
+            return f"{results[0]['count']} transactions"
+        for field in ("total", "average", "monthly_income"):
+            if fields == {field}:
+                text = " + ".join(format_amount(r[field], r.get("currency")) for r in results)
+                return f"{text} on average" if field == "average" else text
+        return None
 
     def _fallback_format(self, results: List[Dict[str, Any]], question: str) -> str:
         """Simple fallback formatting without LLM."""
@@ -105,7 +107,7 @@ class ResponseFormatter:
             items = []
             for key, value in results[0].items():
                 if value is not None:
-                    formatted_value = self._format_value(value)
+                    formatted_value = self._format_value(value, results[0].get("currency"))
                     items.append(f"**{key}**: {formatted_value}")
             return "\n".join(items)
 
@@ -113,8 +115,8 @@ class ResponseFormatter:
         for i, row in enumerate(results[:10], 1):
             parts = []
             for key, value in row.items():
-                if value is not None and key not in ["id", "user_id", "account_id", "category_id"]:
-                    parts.append(f"{self._format_value(value)}")
+                if value is not None and key not in ["id", "user_id", "account_id", "category_id", "currency"]:
+                    parts.append(self._format_value(value, row.get("currency")))
             if parts:
                 lines.append(f"{i}. {' | '.join(parts)}")
 
@@ -123,12 +125,12 @@ class ResponseFormatter:
 
         return "\n".join(lines) if lines else "No data to display."
 
-    def _format_value(self, value: Any) -> str:
+    def _format_value(self, value: Any, currency: Optional[str] = None) -> str:
         """Format a single value for display."""
         if isinstance(value, (datetime, date)):
             return value.strftime("%Y-%m-%d")
         if isinstance(value, Decimal):
-            return f"€{float(value):.2f}"
+            return format_amount(value, currency)
         if isinstance(value, float):
             if value == int(value):
                 return str(int(value))
