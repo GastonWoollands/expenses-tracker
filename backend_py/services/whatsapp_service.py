@@ -3,17 +3,17 @@ WhatsApp service for processing WhatsApp messages and saving expenses
 """
 
 import asyncio
-import os
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional, Dict, Any
 from collections import defaultdict
-import httpx
 
 from database.neon_client import get_neon
 from services.expense_service import ExpenseService
 from models.expense import ExpenseCreate
+from config.settings import DEFAULT_CURRENCY, local_date_from_epoch
 from config.transcription import VOICE_CONFIRMATION_ENABLED
+from services.whatsapp_client import WhatsAppApiError, WhatsAppClient
 from services.voice_session_store import (
     voice_session_store,
     PendingVoiceExpense,
@@ -25,12 +25,16 @@ from utils.llm_classifier import classify_expense as classify_expense_llm
 
 logger = logging.getLogger(__name__)
 
-WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
-WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN")
-WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID")
-
 processed_messages = set()
 message_timestamps = defaultdict(list)
+
+
+def parse_expense_date(value: Any, fallback: date) -> date:
+    """Date given by the model, or `fallback` if it is missing or does not exist."""
+    try:
+        return date.fromisoformat(value[:10])
+    except (TypeError, ValueError):
+        return fallback
 
 
 class WhatsAppService:
@@ -38,6 +42,7 @@ class WhatsAppService:
 
     def __init__(self):
         self.expense_service = ExpenseService()
+        self.client = WhatsAppClient()
         self._neon = None
 
     @property
@@ -79,43 +84,11 @@ class WhatsAppService:
             if user:
                 return str(user["id"])
 
-            logger.warning("User not found for phone number: %s", phone_number)
+            logger.warning("Message from an unregistered phone number")
             return None
         except Exception as e:
             logger.error("Error looking up user by phone: %s", e)
             return None
-
-    async def download_whatsapp_audio(self, media_id: str) -> bytes:
-        if not WHATSAPP_ACCESS_TOKEN:
-            raise ValueError("WHATSAPP_ACCESS_TOKEN not set - cannot download media")
-
-        try:
-            url = f"https://graph.facebook.com/v18.0/{media_id}"
-            headers = {"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"}
-
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.get(url, headers=headers)
-                if response.status_code != 200:
-                    raise Exception(f"Failed to get media URL: {response.status_code}")
-
-                media_data = response.json()
-                media_url = media_data.get("url")
-                if not media_url:
-                    raise Exception("Media URL not found in response")
-
-                download_headers = {"Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}"}
-                download_response = await client.get(
-                    media_url, headers=download_headers, timeout=60.0
-                )
-                if download_response.status_code != 200:
-                    raise Exception(f"Failed to download media: {download_response.status_code}")
-
-                logger.info("Successfully downloaded audio media: %s", media_id)
-                return download_response.content
-
-        except Exception as e:
-            logger.error("Error downloading WhatsApp audio %s: %s", media_id, e)
-            raise
 
     async def transcribe_audio(
         self, audio_bytes: bytes, file_extension: str = ".ogg"
@@ -133,9 +106,10 @@ class WhatsAppService:
             logger.error("Error transcribing audio: %s", e)
             raise
 
-    async def classify_expense(self, text: str) -> Dict[str, Any]:
+    async def classify_expense(self, text: str, today: date) -> Dict[str, Any]:
         try:
-            return classify_expense_llm(text)
+            # The SDK call is synchronous: keep it off the event loop.
+            return await asyncio.to_thread(classify_expense_llm, text, today)
         except Exception as e:
             logger.error("Error classifying expense: %s", e)
             return {
@@ -150,21 +124,19 @@ class WhatsAppService:
         user_id: str,
         category: str,
         amount: float,
-        date_str: str,
+        spent_on: date,
         description: str,
     ) -> Any:
         try:
-            try:
-                expense_date = datetime.strptime(date_str, "%Y-%m-%d")
-            except Exception:
-                expense_date = datetime.now()
+            # Local calendar date at 00:00, the same convention the web app uses.
+            expense_date = datetime.combine(spent_on, datetime.min.time())
 
             expense_data = ExpenseCreate(
                 amount=float(amount),
                 category=category,
                 description=description,
                 date=expense_date,
-                currency="EUR",
+                currency=DEFAULT_CURRENCY,
             )
 
             expense = await self.expense_service.create_expense(expense_data, user_id)
@@ -174,33 +146,20 @@ class WhatsAppService:
             logger.error("Error saving expense to Neon: %s", e)
             raise
 
-    async def send_whatsapp_reply(self, to_number: str, message_text: str):
-        if not WHATSAPP_ACCESS_TOKEN or not WHATSAPP_PHONE_NUMBER_ID:
-            logger.info("WhatsApp reply disabled (missing access token)")
-            return
-
+    async def send_whatsapp_reply(self, to_number: str, message_text: str) -> bool:
+        """Send a reply. Never raises: the expense is already saved at this point."""
         try:
-            url = f"https://graph.facebook.com/v18.0/{WHATSAPP_PHONE_NUMBER_ID}/messages"
-            headers = {
-                "Authorization": f"Bearer {WHATSAPP_ACCESS_TOKEN}",
-                "Content-Type": "application/json",
-            }
-            payload = {
-                "messaging_product": "whatsapp",
-                "to": to_number,
-                "type": "text",
-                "text": {"body": message_text},
-            }
-
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.post(url, json=payload, headers=headers)
-                if response.status_code == 200:
-                    logger.info("WhatsApp reply sent to %s", to_number)
-                else:
-                    logger.warning("Failed to send WhatsApp reply: %s", response.status_code)
-
-        except Exception as e:
-            logger.error("Error sending WhatsApp reply: %s", e)
+            await self.client.send_text(to_number, message_text)
+            logger.info("WhatsApp reply sent")
+            return True
+        except WhatsAppApiError as e:
+            if e.is_auth_error:
+                logger.critical("WhatsApp token rejected, the bot cannot reply: %s", e)
+            else:
+                logger.error("Failed to send WhatsApp reply: %s", e)
+        except Exception:
+            logger.exception("Failed to send WhatsApp reply")
+        return False
 
     def _build_confirmation_message(
         self, transcription: TranscriptionResult, normalized_text: str, updated: bool = False
@@ -233,9 +192,11 @@ class WhatsAppService:
             final_text = message_text.strip()
 
         voice_session_store.clear(from_number)
-        await self._process_expense_text(from_number, user_id, final_text)
+        await self._process_expense_text(from_number, user_id, final_text, pending.sent_on)
 
-    async def _process_voice_message(self, from_number: str, user_id: str, message: dict) -> None:
+    async def _process_voice_message(
+        self, from_number: str, user_id: str, message: dict, sent_on: date
+    ) -> None:
         message_type = message.get("type")
         audio_obj = message.get("audio") or message.get("voice")
         if not audio_obj:
@@ -255,7 +216,7 @@ class WhatsAppService:
             had_pending = voice_session_store.get_pending(from_number) is not None
 
             await self.send_whatsapp_reply(from_number, "Transcribing audio...")
-            audio_bytes = await self.download_whatsapp_audio(media_id)
+            audio_bytes = await self.client.download_media(media_id)
 
             mime_type = audio_obj.get("mime_type", "").lower()
             if "mp3" in mime_type:
@@ -266,7 +227,9 @@ class WhatsAppService:
                 file_extension = ".ogg"
 
             transcription = await self.transcribe_audio(audio_bytes, file_extension)
-            normalized_text = normalize_expense_transcription(transcription.text)
+            normalized_text = await asyncio.to_thread(
+                normalize_expense_transcription, transcription.text
+            )
             logger.info("Voice transcription: raw=%r normalized=%r", transcription.text, normalized_text)
 
             from chatbot.service import get_chatbot_service
@@ -274,11 +237,7 @@ class WhatsAppService:
             chatbot = get_chatbot_service()
             chatbot_response = await chatbot.process_message(normalized_text, user_id)
 
-            if chatbot_response.intent == "query":
-                await self.send_whatsapp_reply(from_number, chatbot_response.answer)
-                return
-
-            if chatbot_response.intent == "greeting":
+            if chatbot_response.is_final:
                 await self.send_whatsapp_reply(from_number, chatbot_response.answer)
                 return
 
@@ -291,6 +250,7 @@ class WhatsAppService:
                         normalized_text=normalized_text,
                         avg_logprob=transcription.avg_logprob,
                         created_at=datetime.now(),
+                        sent_on=sent_on,
                     ),
                 )
                 await self.send_whatsapp_reply(
@@ -301,7 +261,9 @@ class WhatsAppService:
                 )
                 return
 
-            await self._process_expense_text(from_number, user_id, normalized_text)
+            await self._process_expense_text(
+                from_number, user_id, normalized_text, sent_on
+            )
 
         except Exception as e:
             logger.error("Error processing %s message: %s", message_type, e)
@@ -311,23 +273,19 @@ class WhatsAppService:
             )
 
     async def _process_expense_text(
-        self, from_number: str, user_id: str, message_text: str
+        self, from_number: str, user_id: str, message_text: str, sent_on: date
     ) -> None:
         from chatbot.service import get_chatbot_service
 
         chatbot = get_chatbot_service()
         chatbot_response = await chatbot.process_message(message_text, user_id)
 
-        if chatbot_response.intent == "query":
-            await self.send_whatsapp_reply(from_number, chatbot_response.answer)
-            return
-
-        if chatbot_response.intent == "greeting":
+        if chatbot_response.is_final:
             await self.send_whatsapp_reply(from_number, chatbot_response.answer)
             return
 
         logger.info("Classifying expense text: %s", message_text)
-        result = await self.classify_expense(message_text)
+        result = await self.classify_expense(message_text, sent_on)
 
         if not result or result.get("category") is None:
             await self.send_whatsapp_reply(
@@ -338,17 +296,7 @@ class WhatsAppService:
 
         category = result["category"]
         amount = result["amount"]
-        dt = result.get("datetime")
-
-        if not (
-            dt
-            and isinstance(dt, str)
-            and len(dt) >= 10
-            and dt[:4].isdigit()
-            and dt[5:7].isdigit()
-            and dt[8:10].isdigit()
-        ):
-            dt = datetime.now().strftime("%Y-%m-%d")
+        spent_on = parse_expense_date(result.get("datetime"), fallback=sent_on)
 
         description = result.get("description") or message_text
 
@@ -366,8 +314,8 @@ class WhatsAppService:
             return
 
         try:
-            await self.save_expense_to_neon(user_id, category, amount, dt, description)
-            logger.info("Expense saved: %s - %s - %s - %s", category, amount, dt, description)
+            await self.save_expense_to_neon(user_id, category, amount, spent_on, description)
+            logger.info("Expense saved: %s - %s - %s - %s", category, amount, spent_on, description)
 
             amount_str = f"{float(amount):.2f}"
             desc = (description or "-").strip()
@@ -378,14 +326,14 @@ class WhatsAppService:
                 "Expense saved!\n"
                 f"- Category: {category}\n"
                 f"- Amount: {amount_str}\n"
-                f"- Date: {dt}\n"
+                f"- Date: {spent_on}\n"
                 f"- Description: {desc}"
             )
             await self.send_whatsapp_reply(from_number, confirmation_msg)
 
         except Exception as e:
             logger.error("Error saving expense: %s", e)
-            await self.send_whatsapp_reply(from_number, f"Error saving expense: {str(e)}")
+            await self.send_whatsapp_reply(from_number, "Sorry, I couldn't save that expense. Please try again.")
 
     async def process_whatsapp_message(self, message: dict):
         from_number = None
@@ -393,13 +341,9 @@ class WhatsAppService:
             message_id = message.get("id")
             from_number = message.get("from")
             message_type = message.get("type")
+            sent_on = local_date_from_epoch(message.get("timestamp"))
 
-            logger.info(
-                "Processing WhatsApp message: id=%s, from=%s, type=%s",
-                message_id,
-                from_number,
-                message_type,
-            )
+            logger.info("Processing WhatsApp message: id=%s, type=%s", message_id, message_type)
 
             user_id = await self.get_user_by_phone(from_number)
             if not user_id:
@@ -425,11 +369,11 @@ class WhatsAppService:
                     return
 
                 logger.info("Message text: %s", message_text)
-                await self._process_expense_text(from_number, user_id, message_text)
+                await self._process_expense_text(from_number, user_id, message_text, sent_on)
                 return
 
             if message_type in ("audio", "voice"):
-                await self._process_voice_message(from_number, user_id, message)
+                await self._process_voice_message(from_number, user_id, message, sent_on)
                 return
 
             logger.info("Ignoring unsupported message type: %s", message_type)
@@ -438,7 +382,7 @@ class WhatsAppService:
             logger.error("Error processing WhatsApp message: %s", e)
             if from_number:
                 await self.send_whatsapp_reply(
-                    from_number, f"Error processing your message: {str(e)}"
+                    from_number, "Sorry, something went wrong with that message. Please try again."
                 )
 
 

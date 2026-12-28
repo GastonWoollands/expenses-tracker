@@ -1,25 +1,26 @@
 """
-WhatsApp webhook router
+WhatsApp webhook router.
+
+Served on `/webhook` (the URL registered in Meta) and `/whatsapp/webhook`.
 """
 
+import hashlib
+import hmac
 import json
 import logging
 import os
-from fastapi import APIRouter, Request, HTTPException, status, BackgroundTasks, Depends
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from typing import Optional
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi.responses import PlainTextResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
+
 from services.whatsapp_service import whatsapp_service
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/whatsapp", tags=["whatsapp"])
-
-# WhatsApp configuration
-WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN")
-WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN")
-API_TOKEN = os.getenv("API_TOKEN")
-
-# Security
+router = APIRouter(tags=["whatsapp"])
 security = HTTPBearer(auto_error=False)
 
 
@@ -29,119 +30,87 @@ class DirectMessage(BaseModel):
     message: str
 
 
-async def verify_token(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Verify API token for direct message endpoint"""
-    if not API_TOKEN:
-        return  # No token required if not configured
-    if not credentials or credentials.credentials != API_TOKEN:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing API token"
-        )
+def _same(received: str, expected: str) -> bool:
+    return hmac.compare_digest(received.encode(), expected.encode())
+
+
+def is_valid_signature(raw_body: bytes, header: Optional[str], app_secret: str) -> bool:
+    """Check Meta's `X-Hub-Signature-256` header against the raw request body."""
+    if not header or not header.startswith("sha256="):
+        return False
+    expected = hmac.new(app_secret.encode(), raw_body, hashlib.sha256).hexdigest()
+    return _same(header[len("sha256="):], expected)
+
+
+async def verified_body(request: Request) -> bytes:
+    """Return the raw body only if Meta signed it. Never skipped when unconfigured."""
+    app_secret = os.getenv("WHATSAPP_APP_SECRET")
+    if not app_secret:
+        logger.critical("WHATSAPP_APP_SECRET is not set: rejecting all WhatsApp messages")
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Webhook not configured")
+    raw_body = await request.body()
+    if not is_valid_signature(raw_body, request.headers.get("X-Hub-Signature-256"), app_secret):
+        logger.warning("Rejected webhook with missing or invalid signature")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid signature")
+    return raw_body
+
+
+async def verify_api_token(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+) -> None:
+    api_token = os.getenv("API_TOKEN")
+    if not api_token:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Endpoint not configured")
+    if not credentials or not _same(credentials.credentials, api_token):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or missing API token")
 
 
 @router.get("/webhook")
+@router.get("/whatsapp/webhook")
 async def whatsapp_verify(request: Request):
-    """WhatsApp webhook verification endpoint"""
-    query_params = request.query_params
-    
-    mode = query_params.get("hub.mode")
-    token = query_params.get("hub.verify_token")
-    challenge = query_params.get("hub.challenge")
-    
-    logger.info(f"WhatsApp verification request: mode={mode}")
-    
-    if mode and token and mode == "subscribe" and token == WHATSAPP_VERIFY_TOKEN:
-        logger.info("WhatsApp webhook verified successfully")
-        return int(challenge)
-    else:
-        logger.warning("WhatsApp verification failed")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Verification failed"
-        )
+    """Webhook subscription handshake"""
+    params = request.query_params
+    expected = os.getenv("WHATSAPP_VERIFY_TOKEN")
+    token = params.get("hub.verify_token")
+    if params.get("hub.mode") == "subscribe" and expected and token and _same(token, expected):
+        return PlainTextResponse(params.get("hub.challenge", ""))
+    logger.warning("WhatsApp verification failed")
+    raise HTTPException(status.HTTP_403_FORBIDDEN, "Verification failed")
 
 
-async def process_messages_background(data: dict):
-    """Background task to process WhatsApp messages"""
-    entries = data.get("entry", [])
-    for entry in entries:
-        changes = entry.get("changes", [])
-        for change in changes:
-            value = change.get("value", {})
-            messages = value.get("messages", [])
-            
-            for message in messages:
+async def process_messages(data: dict) -> None:
+    for entry in data.get("entry", []):
+        for change in entry.get("changes", []):
+            for message in change.get("value", {}).get("messages", []):
                 message_id = message.get("id")
-                if message_id and whatsapp_service.is_message_processed(message_id):
-                    logger.info(f"Message {message_id} already processed, skipping")
-                    continue
-                
-                # Mark as processed immediately to prevent duplicates
                 if message_id:
+                    if whatsapp_service.is_message_processed(message_id):
+                        logger.info("Message already processed, skipping")
+                        continue
                     whatsapp_service.mark_message_processed(message_id)
-                
-                try:
-                    await whatsapp_service.process_whatsapp_message(message)
-                except Exception as e:
-                    logger.error(f"Error processing message {message_id}: {e}")
+                await whatsapp_service.process_whatsapp_message(message)
 
 
 @router.post("/webhook")
-async def whatsapp_webhook(request: Request, background_tasks: BackgroundTasks):
-    """Receive messages from WhatsApp Business API"""
-    try:
-        try:
-            raw_body = await request.body()
-        except Exception:
-            raw_body = b""
-
-        if not raw_body:
-            logger.info("Webhook POST received with empty body; acknowledging")
-            return {"status": "ok", "detail": "empty body"}
-
-        try:
-            data = json.loads(raw_body)
-        except Exception:
-            logger.info("Webhook POST received with non-JSON body; acknowledging")
-            return {"status": "ignored", "detail": "invalid json"}
-
-        logger.info("WhatsApp webhook received")
-        
-        if data.get("object") != "whatsapp_business_account":
-            logger.info("Ignoring non-WhatsApp webhook")
-            return {"status": "ignored"}
-        
-        # Process messages in background to return 200 OK quickly
-        # This prevents WhatsApp from retrying the webhook
-        background_tasks.add_task(process_messages_background, data)
-        
-        # Return 200 OK immediately to prevent WhatsApp retries
-        return {"status": "ok"}
-        
-    except Exception as e:
-        logger.error(f"WhatsApp webhook error: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
-        return {"status": "error", "detail": str(e)}
-
-
-@router.post("/send_message")
-async def send_message(
-    data: DirectMessage,
-    _: None = Depends(verify_token)
+@router.post("/whatsapp/webhook")
+async def whatsapp_webhook(
+    background_tasks: BackgroundTasks, raw_body: bytes = Depends(verified_body)
 ):
-    """Direct API to classify and save a message, then notify the user via WhatsApp"""
+    """Receive messages; answer 200 at once and process in the background."""
     try:
-        fake_message = {
-            "id": "api_direct_msg",
-            "from": data.from_number,
-            "type": "text",
-            "text": {"body": data.message},
-        }
-        await whatsapp_service.process_whatsapp_message(fake_message)
-        return {"status": "ok"}
-    except Exception as e:
-        logger.error(f"Direct send_message error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        data = json.loads(raw_body)
+    except ValueError:
+        return {"status": "ignored", "detail": "invalid json"}
+    if not isinstance(data, dict) or data.get("object") != "whatsapp_business_account":
+        return {"status": "ignored"}
+    background_tasks.add_task(process_messages, data)
+    return {"status": "ok"}
 
+
+@router.post("/whatsapp/send_message", dependencies=[Depends(verify_api_token)])
+async def send_message(data: DirectMessage):
+    """Direct API to classify and save a message, then notify the user via WhatsApp"""
+    await whatsapp_service.process_whatsapp_message(
+        {"from": data.from_number, "type": "text", "text": {"body": data.message}}
+    )
+    return {"status": "ok"}

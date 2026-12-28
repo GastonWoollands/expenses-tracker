@@ -77,7 +77,7 @@ const FixedExpenseList: React.FC<FixedExpenseListProps> = ({
                 <div className="flex items-center gap-2 text-sm">
                   <Coins className="h-4 w-4 shrink-0 text-fg-muted" aria-hidden />
                   <span className="text-fg-muted">Amount</span>
-                  <span className="font-semibold tabular-nums text-fg">{formatCurrency(fixedExpense.amount)}</span>
+                  <span className="font-semibold tabular-nums text-fg">{formatCurrency(fixedExpense.amount, fixedExpense.currency)}</span>
                 </div>
 
                 <div className="flex items-center gap-2 text-sm">

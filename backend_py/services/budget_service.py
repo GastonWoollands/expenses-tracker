@@ -3,6 +3,7 @@ Budget service for managing budgets
 """
 
 from typing import List, Optional, Dict, Any
+from config.settings import local_now
 from database.neon_client import get_neon
 from models.budget import Budget, BudgetCreate, BudgetUpdate
 from config.categories import CATEGORIES
@@ -56,9 +57,9 @@ class BudgetService:
         """Get budgets with current expenses and percentages for the specified month/year"""
         # Build date filter for current month if not specified
         if month is None:
-            month = datetime.now().month
+            month = local_now().month
         if year is None:
-            year = datetime.now().year
+            year = local_now().year
         
         query = """
             SELECT 

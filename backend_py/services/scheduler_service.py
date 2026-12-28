@@ -5,9 +5,9 @@ Scheduler service for automatic fixed expenses application
 from typing import List, Dict, Any, Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from datetime import datetime
 import logging
 import os
+from config.settings import APP_TIMEZONE, local_now
 from database.neon_client import get_neon
 from services.fixed_expense_service import FixedExpenseService
 
@@ -35,19 +35,21 @@ class SchedulerService:
             return
         
         try:
-            self.scheduler = AsyncIOScheduler()
+            self.scheduler = AsyncIOScheduler(timezone=APP_TIMEZONE)
             
             # Add daily job to check and apply fixed expenses
             self.scheduler.add_job(
                 self.daily_fixed_expenses_job,
-                trigger=CronTrigger(hour=self.schedule_hour, minute=self.schedule_minute),
+                trigger=CronTrigger(
+                    hour=self.schedule_hour, minute=self.schedule_minute, timezone=APP_TIMEZONE
+                ),
                 id="daily_fixed_expenses",
                 name="Apply fixed expenses daily check",
                 replace_existing=True
             )
             
             self.scheduler.start()
-            logger.info(f"Scheduler started. Daily job scheduled for {self.schedule_hour:02d}:{self.schedule_minute:02d} UTC")
+            logger.info(f"Scheduler started. Daily job scheduled for {self.schedule_hour:02d}:{self.schedule_minute:02d} {APP_TIMEZONE}")
         except Exception as e:
             logger.error(f"Failed to start scheduler: {e}")
             raise
@@ -135,7 +137,7 @@ class SchedulerService:
             return
         
         try:
-            now = datetime.now()
+            now = local_now()
             year = now.year
             month = now.month
             
@@ -162,7 +164,7 @@ class SchedulerService:
             return
         
         try:
-            now = datetime.now()
+            now = local_now()
             year = now.year
             month = now.month
             

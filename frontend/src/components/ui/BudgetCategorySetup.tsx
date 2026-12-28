@@ -9,6 +9,10 @@ import Input from '../Input';
 import { ALL_CATEGORIES, CORE_CATEGORIES } from '../../config/categories';
 import { budgetApiService } from '../../services/budgetApi';
 
+// Stable reference: an inline `[]` default is a new array on every render, which
+// re-triggers the effect that depends on it and loops forever.
+const NO_BUDGETS: never[] = [];
+
 export interface CategorySetup {
   key: string;
   name: string;
@@ -28,7 +32,7 @@ const BudgetCategorySetup: React.FC<BudgetCategorySetupProps> = ({
   isOpen,
   onClose,
   onSave,
-  existingBudgets = [],
+  existingBudgets = NO_BUDGETS,
 }) => {
   const [categories, setCategories] = useState<CategorySetup[]>([]);
   const [saving, setSaving] = useState(false);
@@ -51,6 +55,11 @@ const BudgetCategorySetup: React.FC<BudgetCategorySetupProps> = ({
       setCategories(initialCategories);
     }
   }, [isOpen, existingBudgets]);
+
+  // Separate from the effect above so a budgets refresh never wipes an active search.
+  useEffect(() => {
+    if (!isOpen) setSearchTerm('');
+  }, [isOpen]);
 
   const filteredCategories = useMemo(() => {
     if (!searchTerm.trim()) {
@@ -249,7 +258,7 @@ const BudgetCategorySetup: React.FC<BudgetCategorySetupProps> = ({
 
                     {category.enabled && (
                       <div className="flex shrink-0 items-center gap-2">
-                        <span className="text-sm text-fg-muted">$</span>
+                        <span className="text-sm text-fg-muted">€</span>
                         <Input
                           type="number"
                           step="0.01"

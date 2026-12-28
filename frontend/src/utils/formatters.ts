@@ -2,10 +2,13 @@
  * Utility functions for formatting and calculations
  */
 
-export function formatCurrency(amount: number): string {
+/** Currency used when a record does not carry its own (matches the backend default). */
+export const DEFAULT_CURRENCY = 'EUR';
+
+export function formatCurrency(amount: number, currency: string = DEFAULT_CURRENCY): string {
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
-    currency: 'USD',
+    currency,
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(amount);

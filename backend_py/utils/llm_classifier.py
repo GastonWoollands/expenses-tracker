@@ -6,6 +6,7 @@ import os
 import re
 import json
 import logging
+from datetime import date
 from typing import Any, Dict, Optional
 from functools import lru_cache
 from agno.agent import Agent
@@ -30,7 +31,7 @@ def get_agent() -> Agent:
         raise
 
 
-def _get_prompt(text: str) -> str:
+def _get_prompt(text: str, today: date) -> str:
     """Builds the prompt for the LLM."""
     return f"""
         You are a helpful assistant that extracts structured information from a text.
@@ -40,6 +41,7 @@ def _get_prompt(text: str) -> str:
         - Datetime (ISO format if possible)
         - Description (short description of the expense)
         
+        IMPORTANT: Today is {today.isoformat()} ({today.strftime('%A')}). Resolve relative dates ("ayer", "el lunes") from it. If the text mentions no date, use null.
         IMPORTANT: Classify the expense into a category, if the text does not contain an expense, you should return \"Uncategorized\".
         IMPORTANT: Most texts are from Apple Pay, some are from user plain text.
         IMPORTANT: If you cannot extract a value, use null for amount and datetime, and \"Uncategorized\" for category.
@@ -108,17 +110,18 @@ def _extract_json(response: str) -> Dict[str, Any]:
     return {"category": category, "amount": amount, "datetime": dt, "description": description}
 
 
-def classify_expense(text: str) -> Dict[str, Any]:
+def classify_expense(text: str, today: date) -> Dict[str, Any]:
     """
     Classifies an expense text using the LLM and returns a dict with category, amount, datetime, and description.
     
     Args:
         text: The expense text to classify
+        today: Local date the message was sent
         
     Returns:
         Dictionary with keys: category, amount, datetime, description
     """
-    prompt = _get_prompt(text)
+    prompt = _get_prompt(text, today)
     try:
         agent = get_agent()
         response = agent.run(prompt)

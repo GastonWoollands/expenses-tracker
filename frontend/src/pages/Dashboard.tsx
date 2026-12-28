@@ -191,8 +191,8 @@ const Dashboard: React.FC = () => {
         key: 'amount',
         label: 'Amount',
         sortable: true,
-        render: (value: unknown) => (
-          <span className="font-light text-fg">{formatCurrency(Number(value))}</span>
+        render: (value: unknown, expense: Expense) => (
+          <span className="font-light text-fg">{formatCurrency(Number(value), expense.currency)}</span>
         ),
         className: 'text-right w-20 sm:w-24',
       },

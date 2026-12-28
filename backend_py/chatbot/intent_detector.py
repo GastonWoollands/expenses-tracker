@@ -3,10 +3,7 @@ Intent detection for categorizing messages as queries or expense logging.
 """
 
 import re
-import logging
-from typing import Literal, List, Dict, Any, Optional
-
-logger = logging.getLogger(__name__)
+from typing import Literal
 
 IntentType = Literal["query", "expense", "greeting", "unknown"]
 
@@ -14,26 +11,14 @@ IntentType = Literal["query", "expense", "greeting", "unknown"]
 class IntentDetector:
     """Detects user intent from message text."""
 
-    QUERY_PATTERNS = [
-        r"(?:how much|cuánto|cuanto)",
-        r"(?:how much|cuánto|cuanto gaste|cuánto gasté|cuánto gastó)",
-        r"(?:show me|muéstrame|muestra)",
-        r"(?:show me|muéstrame|muestra|mostrame detalles|mostrame los detalles)",
-        r"(?:what|qué|que).+(?:spend|spent|gast[oé])",
-        r"(?:compare|comparar|comparison|comparame)",
-        r"(?:total|sum|suma)",
-        r"(?:average|promedio|avg)",
-        r"(?:which|cuál|cual).+(?:category|categoría)",
-        r"(?:list|listar|lista).+(?:expense|gasto)",
-        r"(?:trend|tendencia)",
-        r"(?:pattern|patrón)",
-        r"(?:top|mayor|highest|lowest)",
-        r"(?:breakdown|desglose)",
-        r"(?:analysis|análisis)",
-        r"(?:summary|resumen)",
-        r"(?:last|últim[oa]s?).+(?:month|week|day|mes|semana|día)",
-        r"(?:this|est[ea]).+(?:month|week|mes|semana)",
-        r"\?$",
+    # Wording that makes a message with a number a question ("gastos de más de 50€").
+    QUESTION_PATTERNS = [
+        r"[?¿]",
+        r"\b(?:how much|how many|cu[aá]nt[oa]s?|cu[aá]l(?:es)?|which|what)\b",
+        r"\bqué\b|^que\b",
+        r"\b(?:show|mu[eé]stra(?:me)?|mostr[aá](?:me)?|dame|list(?:ar|ame)?)\b",
+        r"\b(?:compar\w*|promedio|average|resumen|summary|desglose|breakdown|tendencia|trend)\b",
+        r"^(?:mis |los |my )?(?:gastos|expenses)\b",
     ]
 
     EXPENSE_PATTERNS = [
@@ -50,69 +35,37 @@ class IntentDetector:
         r"^(?:good\s+(?:morning|afternoon|evening))[\s!.,]*$",
     ]
 
+    # Numbers that are dates or periods, not amounts.
+    DATE_NUMBERS = re.compile(
+        r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b"
+        r"|\b\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|sep\w*|oct\w*|nov\w*|dic\w*)\b"
+        r"|\b\d+\s+(?:d[ií]as?|semanas?|mes(?:es)?|años?|days?|weeks?|months?|years?)\b"
+        r"|\b20\d{2}\b(?!\s*(?:€|\$|eur|usd))",
+        re.IGNORECASE,
+    )
+
     def __init__(self):
-        self._query_compiled = [re.compile(p, re.IGNORECASE) for p in self.QUERY_PATTERNS]
+        self._question_compiled = [re.compile(p, re.IGNORECASE) for p in self.QUESTION_PATTERNS]
         self._expense_compiled = [re.compile(p, re.IGNORECASE) for p in self.EXPENSE_PATTERNS]
         self._greeting_compiled = [re.compile(p, re.IGNORECASE) for p in self.GREETING_PATTERNS]
 
-    def detect(
-        self,
-        text: str,
-        history: Optional[List[Dict[str, Any]]] = None,
-    ) -> IntentType:
+    def detect(self, text: str) -> IntentType:
         """
-        Detect intent from message text.
-
-        When intent would be "unknown", if conversation history is provided and
-        the last exchange was a query (bot answered about expenses), treat the
-        current message as a follow-up query (e.g. "give me the description of
-        each expense related to this").
-
-        Returns:
-            - "query": User is asking a question about their expenses
-            - "expense": User is logging a new expense
-            - "greeting": User is greeting
-            - "unknown": Intent could not be determined
+        Classify a message: an amount without question wording is an expense;
+        anything else that is not a greeting is treated as a question.
         """
         if not text or not text.strip():
             return "unknown"
-
         text = text.strip()
-        logger.debug(f"Detecting intent for: {text[:50]}...")
 
-        for pattern in self._greeting_compiled:
-            if pattern.search(text):
-                logger.info(f"Intent detected: greeting")
-                return "greeting"
+        if any(p.search(text) for p in self._greeting_compiled):
+            return "greeting"
 
-        expense_score = sum(1 for p in self._expense_compiled if p.search(text))
-        query_score = sum(1 for p in self._query_compiled if p.search(text))
-
-        logger.debug(f"Intent scores - query: {query_score}, expense: {expense_score}")
-
-        if expense_score > 0 and expense_score >= query_score:
-            logger.info(f"Intent detected: expense (score: {expense_score})")
-            return "expense"
-
-        if query_score > 0:
-            logger.info(f"Intent detected: query (score: {query_score})")
-            return "query"
-
-        if text.endswith("?"):
-            logger.info("Intent detected: query (ends with ?)")
-            return "query"
-
-        if self._has_amount_pattern(text):
-            logger.info("Intent detected: expense (has amount)")
-            return "expense"
-
-        # Follow-up: unknown but we have recent query context → treat as query
-        if history and len(history) > 0:
-            logger.info("Intent detected: query (follow-up from conversation history)")
-            return "query"
-
-        logger.info("Intent detected: unknown")
-        return "query"
+        looks_like_expense = any(
+            p.search(text) for p in self._expense_compiled
+        ) or self._has_amount_pattern(self.DATE_NUMBERS.sub(" ", text))
+        is_question = any(p.search(text) for p in self._question_compiled)
+        return "expense" if looks_like_expense and not is_question else "query"
 
     def _has_amount_pattern(self, text: str) -> bool:
         """Check if text contains an amount pattern that suggests expense logging."""
