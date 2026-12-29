@@ -79,7 +79,7 @@ class BudgetService:
                 END), 0) as spent_amount
             FROM budgets b
             LEFT JOIN categories c ON b.category_id = c.id
-            LEFT JOIN transactions t ON (
+            LEFT JOIN active_transactions t ON (
                 t.user_id = b.user_id 
                 AND t.category_id = b.category_id 
                 AND t.type = 'expense'
