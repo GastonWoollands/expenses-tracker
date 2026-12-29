@@ -25,6 +25,7 @@ def get_agent() -> Agent:
         return Agent(
             model=Gemini(id=GEMINI_MODEL),
             markdown=True,
+            telemetry=False,
         )
     except Exception as e:
         logger.error(f"Failed to initialize LLM agent: {e}")
