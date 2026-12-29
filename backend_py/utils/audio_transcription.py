@@ -6,10 +6,8 @@ import os
 import tempfile
 import logging
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from functools import lru_cache
-
-import whisper
 
 from config.transcription import (
     WHISPER_MODEL,
@@ -18,6 +16,9 @@ from config.transcription import (
     WHISPER_CONFIDENCE_THRESHOLD,
 )
 from utils.audio_preprocessor import preprocess_audio_to_wav, is_ffmpeg_available
+
+if TYPE_CHECKING:
+    import whisper
 
 logger = logging.getLogger(__name__)
 
@@ -47,8 +48,11 @@ class TranscriptionResult:
 
 
 @lru_cache(maxsize=1)
-def get_whisper_model(model_name: str = WHISPER_MODEL) -> whisper.Whisper:
+def get_whisper_model(model_name: str = WHISPER_MODEL) -> "whisper.Whisper":
     """Load and cache the Whisper model."""
+    # Imported here: it pulls in torch, which would make every cold start wait for it.
+    import whisper
+
     try:
         logger.info("Loading Whisper model: %s", model_name)
         model = whisper.load_model(model_name)
