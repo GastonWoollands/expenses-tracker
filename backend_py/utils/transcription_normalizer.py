@@ -35,7 +35,7 @@ Transcript:
 
 @lru_cache(maxsize=1)
 def _get_normalizer_agent() -> Agent:
-    return Agent(model=Gemini(id=GEMINI_MODEL), markdown=True)
+    return Agent(model=Gemini(id=GEMINI_MODEL), markdown=True, telemetry=False)
 
 
 def normalize_expense_transcription(raw_text: str) -> str:
