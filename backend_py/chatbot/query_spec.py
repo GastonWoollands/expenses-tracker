@@ -90,7 +90,7 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
             f"COALESCE(t.currency, {default_currency}::text) AS currency, "
             "COALESCE(SUM(t.amount), 0) AS spent "
             "FROM budgets b JOIN categories c ON c.id = b.category_id "
-            "LEFT JOIN transactions t ON t.category_id = b.category_id "
+            "LEFT JOIN active_transactions t ON t.category_id = b.category_id "
             "AND t.user_id = b.user_id AND t.type = 'expense' "
             f"AND t.occurred_at >= {start}::date AND t.occurred_at < {end}::date "
             f"WHERE b.user_id = $1{category} "
@@ -116,7 +116,7 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
             where.append(f"t.amount {operator} {args.bind(amount)}::float8")
 
     source = (
-        "FROM transactions t LEFT JOIN categories c ON c.id = t.category_id "
+        "FROM active_transactions t LEFT JOIN categories c ON c.id = t.category_id "
         f"WHERE {' AND '.join(where)}"
     )
     # Only lists and rankings may be cut short; cutting other rows would hide a currency or a month.

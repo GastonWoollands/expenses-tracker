@@ -3,8 +3,10 @@ Fixed expense service for managing recurring expenses
 """
 
 from typing import List, Optional, Dict, Any
+from config.settings import local_now
 from database.neon_client import get_neon
-from datetime import datetime, date, timedelta
+from services.recurrence import due_dates
+from datetime import date, timedelta
 import uuid
 import logging
 import calendar
@@ -140,6 +142,10 @@ class FixedExpenseService:
             if day_of_week is None or day_of_week < 0 or day_of_week > 6:
                 raise ValueError("day_of_week must be between 0 (Sunday) and 6 (Saturday) for weekly interval")
         
+        fixed_month = fixed_expense_data.get("month")
+        if fixed_interval == 'yearly' and (not fixed_month or not 1 <= fixed_month <= 12):
+            raise ValueError("month must be between 1 and 12 for yearly intervals")
+        
         # Create fixed expense template
         fixed_expense_id = str(uuid.uuid4())
         
@@ -147,9 +153,9 @@ class FixedExpenseService:
             INSERT INTO fixed_expenses (
                 id, user_id, category_id, amount, currency, description,
                 fixed_interval, fixed_day_of_month, fixed_day_of_week, is_active,
-                created_at, updated_at
+                fixed_month, applied_through, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
             RETURNING *
         """
         
@@ -164,7 +170,10 @@ class FixedExpenseService:
             fixed_interval,
             day_of_month if fixed_interval in ['monthly', 'yearly'] else None,
             day_of_week if fixed_interval == 'weekly' else None,
-            fixed_expense_data.get("is_active", True)
+            fixed_expense_data.get("is_active", True),
+            fixed_month if fixed_interval == 'yearly' else None,
+            # The current month counts from its first day.
+            local_now().date().replace(day=1) - timedelta(days=1)
         )
         
         if result:
@@ -231,8 +240,18 @@ class FixedExpenseService:
         
         if "is_active" in fixed_expense_data:
             updates.append(f"is_active = ${param_index}")
-            values.append(fixed_expense_data["is_active"])
-            param_index += 1
+            if fixed_expense_data["is_active"]:
+                # Days that went by while it was paused are not charged.
+                updates.append(
+                    "applied_through = CASE WHEN is_active THEN applied_through "
+                    f"ELSE GREATEST(applied_through, ${param_index + 1}) END"
+                )
+                values.append(True)
+                values.append(local_now().date() - timedelta(days=1))
+                param_index += 2
+            else:
+                values.append(False)
+                param_index += 1
         
         if "category" in fixed_expense_data or "category_name" in fixed_expense_data:
             category_name = fixed_expense_data.get("category") or fixed_expense_data.get("category_name")
@@ -280,134 +299,111 @@ class FixedExpenseService:
         result = await self.neon.fetchrow(query, fixed_expense_id, user_id)
         return result is not None
     
-    async def apply_fixed_expenses_for_month(self, user_id: str, year: int, month: int) -> int:
-        """Apply fixed expenses for a given month/year. Returns count of transactions created."""
-        # Get all active fixed expenses for the user
-        fixed_expenses = await self.get_fixed_expenses(user_id)
-        active_fixed_expenses = [fe for fe in fixed_expenses if fe.get("is_active", True)]
-        
-        if not active_fixed_expenses:
-            return 0
-        
-        created_count = 0
-        
-        for fixed_expense in active_fixed_expenses:
+    async def apply_due(self, today: date, user_id: Optional[str] = None) -> int:
+        """Record every recurring expense due up to today and not dealt with yet.
+
+        Does not depend on running on a given day: the server sleeps, so it catches up
+        from `applied_through` whenever it wakes. Returns the number of rows created.
+        """
+        rows = await self.neon.fetch(
+            "SELECT id FROM fixed_expenses WHERE is_active AND ($1::text IS NULL OR user_id = $1)",
+            user_id,
+        )
+        created = 0
+        for row in rows:
             try:
-                fixed_interval = fixed_expense.get("fixed_interval", "monthly")
-                
-                # Determine dates to apply based on interval
-                dates_to_apply = []
-                
-                if fixed_interval == "daily":
-                    # Apply every day of the month
-                    last_day = calendar.monthrange(year, month)[1]
-                    dates_to_apply = [date(year, month, day) for day in range(1, last_day + 1)]
-                
-                elif fixed_interval == "weekly":
-                    # Apply on specified day of week
-                    day_of_week = fixed_expense.get("day_of_week")
-                    if day_of_week is None:
-                        logger.warning(f"Fixed expense {fixed_expense['id']} has weekly interval but no day_of_week")
-                        continue
-                    
-                    # Find all occurrences of this day of week in the month
-                    first_day = date(year, month, 1)
-                    last_day = calendar.monthrange(year, month)[1]
-                    
-                    # Find first occurrence of the day
-                    days_ahead = (day_of_week - first_day.weekday()) % 7
-                    first_occurrence = first_day + timedelta(days=days_ahead)
-                    
-                    current = first_occurrence
-                    while current.month == month:
-                        dates_to_apply.append(current)
-                        current += timedelta(days=7)
-                
-                elif fixed_interval == "monthly":
-                    # Apply on specified day of month
-                    day_of_month = fixed_expense.get("day_of_month", 1)
-                    last_day_of_month = calendar.monthrange(year, month)[1]
-                    actual_day = min(day_of_month, last_day_of_month)
-                    dates_to_apply = [date(year, month, actual_day)]
-                
-                elif fixed_interval == "yearly":
-                    # Apply on specified month/day (only if this is the correct month)
-                    day_of_month = fixed_expense.get("day_of_month", 1)
-                    # For yearly, we'd need to store the month as well
-                    # For now, assume it applies in the current month if day matches
-                    # This is a simplification - ideally we'd store the month in the template
-                    last_day_of_month = calendar.monthrange(year, month)[1]
-                    actual_day = min(day_of_month, last_day_of_month)
-                    dates_to_apply = [date(year, month, actual_day)]
-                
-                if not dates_to_apply:
-                    continue
-                
-                # Get or create default account
-                account_id = await self._get_or_create_default_account(user_id)
-                currency_code = fixed_expense.get("currency", "EUR")
-                
-                # Create transactions for each date
-                for transaction_date in dates_to_apply:
-                    # Check if transaction already exists
-                    existing = await self.neon.fetchrow(
-                        """
-                        SELECT id FROM transactions
-                        WHERE user_id = $1
-                        AND category_id = $2
-                        AND amount = $3
-                        AND description = $4
-                        AND DATE(occurred_at) = $5
-                        AND type = 'expense'
-                        LIMIT 1
-                        """,
-                        user_id,
-                        fixed_expense["category_id"],
-                        fixed_expense["amount"],
-                        fixed_expense["description"],
-                        transaction_date
-                    )
-                    
-                    if existing:
-                        logger.debug(f"Transaction already exists for fixed expense {fixed_expense['id']} on {transaction_date}")
-                        continue
-                    
-                    # Create the expense transaction
-                    # Mark as fixed expense since it comes from a fixed expense template
-                    transaction_id = str(uuid.uuid4())
-                    
-                    query = """
-                        INSERT INTO transactions (
-                            id, user_id, account_id, category_id, type, amount, 
-                            currency, description, occurred_at, is_fixed, created_at
-                        )
-                        VALUES ($1, $2, $3, $4, 'expense', $5, $6, $7, $8, true, NOW())
-                        RETURNING id
-                    """
-                    
-                    occurred_at = datetime.combine(transaction_date, datetime.min.time())
-                    result = await self.neon.fetchrow(
-                        query,
-                        transaction_id,
-                        user_id,
-                        account_id,
-                        fixed_expense["category_id"],
-                        fixed_expense["amount"],
-                        currency_code,
-                        fixed_expense["description"],
-                        occurred_at
-                    )
-                    
-                    if result:
-                        created_count += 1
-                        logger.info(f"Created transaction from fixed expense {fixed_expense['id']} for {transaction_date}")
-                
-            except Exception as e:
-                logger.error(f"Error applying fixed expense {fixed_expense.get('id')}: {e}")
-                continue
-        
-        return created_count
-    
+                created += await self._apply_template(row["id"], today)
+            except Exception:
+                logger.exception("Error applying fixed expense %s", row["id"])
+        return created
+
+    async def _apply_template(self, template_id: Any, today: date) -> int:
+        pool = await self.neon.get_pool()
+        async with pool.acquire() as conn, conn.transaction():
+            # The lock keeps two instances from recording the same template at once.
+            template = await conn.fetchrow(
+                "SELECT * FROM fixed_expenses WHERE id = $1 AND is_active FOR UPDATE", template_id
+            )
+            if template is None:
+                return 0
+            done = template["applied_through"]
+            start = done + timedelta(days=1) if done else today.replace(day=1)
+            if start > today:
+                return 0
+            created = 0
+            for day in due_dates(template, start, today):
+                created += await self._record(conn, template, day)
+            await conn.execute(
+                "UPDATE fixed_expenses SET applied_through = $2 WHERE id = $1", template_id, today
+            )
+            return created
+
+    async def apply_fixed_expenses_for_month(self, user_id: str, year: int, month: int) -> int:
+        """Record a given month on request, up to today. Returns the number of rows created."""
+        first = date(year, month, 1)
+        last = date(year, month, calendar.monthrange(year, month)[1])
+        pool = await self.neon.get_pool()
+        created = 0
+        async with pool.acquire() as conn, conn.transaction():
+            templates = await conn.fetch(
+                "SELECT * FROM fixed_expenses WHERE user_id = $1 AND is_active FOR UPDATE", user_id
+            )
+            for template in templates:
+                for day in due_dates(template, first, min(last, local_now().date())):
+                    created += await self._record(conn, template, day)
+        return created
+
+    async def _record(self, conn: Any, template: Any, day: date) -> int:
+        """Create the row for one due day. 0 if it exists, was deleted or is adopted."""
+        # Monthly and yearly templates count once a month, even if their day was edited.
+        once_a_month = template["fixed_interval"] in ("monthly", "yearly")
+        if await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM transactions
+                WHERE recurring_id = $1 AND (recurring_date = $2
+                    OR ($3 AND date_trunc('month', recurring_date) = date_trunc('month', $2::date)))
+            )
+            """,
+            template["id"], day, once_a_month,
+        ):
+            return 0
+
+        # Rows created before templates were linked: adopt them instead of duplicating.
+        if await conn.fetchval(
+            """
+            UPDATE transactions
+            SET recurring_id = $1, recurring_date = $2, source = 'recurring'
+            WHERE id = (
+                SELECT id FROM transactions
+                WHERE user_id = $3 AND category_id IS NOT DISTINCT FROM $4 AND amount = $5
+                    AND description IS NOT DISTINCT FROM $6 AND occurred_at::date = $2
+                    AND type = 'expense' AND recurring_id IS NULL
+                ORDER BY is_fixed DESC NULLS LAST, created_at LIMIT 1
+            )
+            RETURNING id
+            """,
+            template["id"], day, template["user_id"], template["category_id"],
+            template["amount"], template["description"],
+        ):
+            return 0
+
+        account_id = await self._get_or_create_default_account(template["user_id"])
+        created = await conn.fetchval(
+            """
+            INSERT INTO transactions (
+                user_id, account_id, category_id, type, amount, currency, description,
+                occurred_at, is_fixed, source, recurring_id, recurring_date
+            )
+            VALUES ($1, $2, $3, 'expense', $4, $5, $6, $7::date, true, 'recurring', $8, $7)
+            ON CONFLICT (recurring_id, recurring_date) DO NOTHING
+            RETURNING id
+            """,
+            template["user_id"], account_id, template["category_id"], template["amount"],
+            template["currency"], template["description"], day, template["id"],
+        )
+        return 1 if created else 0
+
     async def _get_or_create_category(self, category_name: str, user_id: str) -> str:
         """Get or create a category by name"""
         # First try to find existing category

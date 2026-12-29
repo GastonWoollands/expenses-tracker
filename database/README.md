@@ -2,6 +2,24 @@
 
 Este directorio contiene los scripts para validar y migrar el schema de la base de datos a la versión compatible con Firebase.
 
+## Migraciones
+
+`schema.sql` es la base y `migrations/*.sql` se aplica encima, en orden numérico. Cada
+migración se ejecuta a mano **antes** de desplegar el código que la usa; la API no las lanza al arrancar.
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/001_inbox_soft_delete_recurring.sql
+```
+
+Las lecturas usan la vista `active_transactions`, que excluye los gastos borrados (`deleted_at`).
+
+Los tests de `backend_py/tests/test_database.py` ejecutan el SQL en un Postgres local y se omiten si no
+hay `TEST_DATABASE_URL` (solo se acepta una URL de socket local):
+
+```bash
+TEST_DATABASE_URL="postgresql://postgres:@/postgres?host=/ruta/al/socket" pytest backend_py/tests
+```
+
 ## Schema Correcto para Firebase
 
 El schema correcto usa:

@@ -30,8 +30,15 @@ sys.modules["whisper"] = whisper_stub
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
+    connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
+
     def blocked(self, address):
+        if self.family == socket.AF_UNIX:  # the local test database
+            return connect(self, address)
         raise AssertionError(f"Test tried to open a network connection to {address}")
 
     monkeypatch.setattr(socket.socket, "connect", blocked)
-    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
+    monkeypatch.setattr(
+        socket.socket, "connect_ex",
+        lambda self, address: connect_ex(self, address) if self.family == socket.AF_UNIX else blocked(self, address),
+    )

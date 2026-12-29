@@ -27,6 +27,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Updated imports for Firebase and Neon
+from config.settings import local_now
 from auth.firebase_auth import firebase_auth_service, get_current_user_from_token
 from services.expense_service import ExpenseService
 from services.fixed_expense_service import FixedExpenseService
@@ -96,8 +97,8 @@ async def startup_event():
     # Start scheduler for automatic fixed expenses application
     from services.scheduler_service import scheduler_service
     await scheduler_service.start()
-    # Apply current month on startup if needed
-    await scheduler_service.apply_current_month_if_needed()
+    # The server sleeps, so catch up on anything due since it last ran
+    await scheduler_service.apply_due_fixed_expenses()
 
 @app.on_event("shutdown")
 async def shutdown_event():
@@ -341,6 +342,8 @@ async def get_expense(
         if not expense:
             raise HTTPException(status_code=404, detail="Expense not found")
         return expense
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -361,6 +364,8 @@ async def update_expense(
             raise HTTPException(status_code=404, detail="Expense not found")
 
         return expense
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -376,8 +381,21 @@ async def delete_expense(
             raise HTTPException(status_code=404, detail="Expense not found")
 
         return {"message": "Expense deleted successfully"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/expenses/{expense_id}/restore", response_model=Expense)
+async def restore_expense(
+    expense_id: str,
+    current_user: User = Depends(get_current_user)
+):
+    """Undo the deletion of an expense"""
+    expense = await expense_service.restore_expense(expense_id, current_user.uid)
+    if not expense:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    return expense
 
 # Analytics endpoints
 @app.get("/analytics/summary")
@@ -691,6 +709,7 @@ async def create_fixed_expense(
             fixed_expense_data.dict(), 
             current_user.uid
         )
+        await fixed_expense_service.apply_due(local_now().date(), current_user.uid)
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -713,6 +732,7 @@ async def update_fixed_expense(
         )
         if not result:
             raise HTTPException(status_code=404, detail="Fixed expense not found")
+        await fixed_expense_service.apply_due(local_now().date(), current_user.uid)
         return result
     except HTTPException:
         raise

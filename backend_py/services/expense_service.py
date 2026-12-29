@@ -67,7 +67,7 @@ class ExpenseService:
         """Get expense by ID"""
         query = """
             SELECT t.*, c.name as category_name
-            FROM transactions t
+            FROM active_transactions t
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.id = $1 AND t.user_id = $2 AND t.type = 'expense'
         """
@@ -95,7 +95,7 @@ class ExpenseService:
         query_parts = [
             """
             SELECT t.*, c.name as category_name
-            FROM transactions t
+            FROM active_transactions t
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.user_id = $1 AND t.type = 'expense'
             """
@@ -162,6 +162,8 @@ class ExpenseService:
         if not updates:
             return await self.get_expense(expense_id, user_id)
         
+        updates.append("updated_at = NOW()")
+        
         # Add WHERE clause parameters
         where_param1 = param_index
         where_param2 = param_index + 1
@@ -171,6 +173,7 @@ class ExpenseService:
             UPDATE transactions
             SET {', '.join(updates)}
             WHERE id = ${where_param1} AND user_id = ${where_param2} AND type = 'expense'
+                AND deleted_at IS NULL
             RETURNING *
         """
         
@@ -187,15 +190,26 @@ class ExpenseService:
         return None
     
     async def delete_expense(self, expense_id: str, user_id: str) -> bool:
-        """Delete an expense"""
+        """Hide an expense. It can be restored, and nothing recreates it."""
         query = """
-            DELETE FROM transactions
-            WHERE id = $1 AND user_id = $2 AND type = 'expense'
+            UPDATE transactions SET deleted_at = NOW(), updated_at = NOW()
+            WHERE id = $1 AND user_id = $2 AND type = 'expense' AND deleted_at IS NULL
             RETURNING id
         """
         
         result = await self.neon.fetchrow(query, expense_id, user_id)
         return result is not None
+    
+    async def restore_expense(self, expense_id: str, user_id: str) -> Optional[Expense]:
+        """Undo a delete"""
+        await self.neon.execute(
+            """
+            UPDATE transactions SET deleted_at = NULL, updated_at = NOW()
+            WHERE id = $1 AND user_id = $2 AND type = 'expense' AND deleted_at IS NOT NULL
+            """,
+            expense_id, user_id,
+        )
+        return await self.get_expense(expense_id, user_id)
     
     async def get_expense_summary(self, user_id: str, month: Optional[int] = None, year: Optional[int] = None) -> Dict[str, Any]:
         """Get expense summary for analytics"""
@@ -205,7 +219,7 @@ class ExpenseService:
                 COUNT(*) as total_count,
                 SUM(amount) as total_amount,
                 AVG(amount) as average_amount
-            FROM transactions
+            FROM active_transactions
             WHERE user_id = $1 AND type = 'expense'
             """
         ]
@@ -258,7 +272,7 @@ class ExpenseService:
                 c.name as category,
                 COUNT(*) as count,
                 SUM(t.amount) as amount
-            FROM transactions t
+            FROM active_transactions t
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.user_id = $1 AND t.type = 'expense'
             """
@@ -357,7 +371,7 @@ class ExpenseService:
                 DATE_TRUNC('month', occurred_at) as month,
                 SUM(amount) as total_amount,
                 COUNT(*) as count
-            FROM transactions"""
+            FROM active_transactions"""
         ]
         
         if needs_category_join:
@@ -450,7 +464,7 @@ class ExpenseService:
                 END as time_of_month,
                 SUM(amount) as total_amount,
                 COUNT(*) as count
-            FROM transactions"""
+            FROM active_transactions"""
         ]
         
         if needs_category_join:
@@ -607,7 +621,7 @@ class ExpenseService:
                 c.name as category,
                 SUM(t.amount) as total_amount,
                 COUNT(*) as count
-            FROM transactions t
+            FROM active_transactions t
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.user_id = $1 AND t.type = 'expense'
             """
@@ -659,7 +673,7 @@ class ExpenseService:
             SELECT 
                 c.name as category,
                 SUM(t.amount) as total_amount
-            FROM transactions t
+            FROM active_transactions t
             LEFT JOIN categories c ON t.category_id = c.id
             WHERE t.user_id = $1 AND t.type = 'expense'
             """
@@ -751,7 +765,7 @@ class ExpenseService:
                 COALESCE({table_prefix}is_fixed, false) as is_fixed,
                 SUM({table_prefix}amount) as total_amount,
                 COUNT(*) as count
-            FROM transactions"""
+            FROM active_transactions"""
         ]
         
         if needs_category_join:
