@@ -14,11 +14,11 @@ import asyncio
 import json
 import logging
 import uuid
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from database.neon_client import get_neon
+from database.transaction import open_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -45,31 +45,6 @@ class LostLease(Exception):
     """Another worker has the message now."""
 
 
-class Transaction:
-    """One open transaction with the interface of NeonConfig, for the services that run inside it."""
-
-    def __init__(self, conn: Any):
-        self._conn = conn
-        self.fetch, self.fetchrow, self.fetchval, self.execute = conn.fetch, conn.fetchrow, conn.fetchval, conn.execute
-
-    async def get_pool(self) -> "Transaction":
-        return self
-
-    async def get_read_only_pool(self) -> "Transaction":
-        return self  # so that a report sees what the same message has just written
-
-    @asynccontextmanager
-    async def acquire(self):
-        yield self
-
-    @asynccontextmanager
-    async def transaction(self, readonly: bool = False):
-        async with self._conn.transaction():  # a savepoint
-            if readonly:
-                await self._conn.execute("SET TRANSACTION READ ONLY")  # until the savepoint ends
-            yield
-
-
 class Inbox:
     def __init__(self, handler: Any, neon: Any = None):
         """`handler` has prepare(message), answer(message, db) and send(to, text)."""
@@ -84,12 +59,13 @@ class Inbox:
             self._neon = get_neon()
         return self._neon
 
-    async def add(self, message_id: Optional[str], kind: str, payload: Dict[str, Any], sent_at: Optional[datetime]) -> bool:
+    async def add(self, message_id: Optional[str], kind: str, payload: Dict[str, Any], sent_at: Optional[datetime],
+                  user_id: Optional[str] = None) -> bool:
         """Store a message. False if it was already here. Raises if it cannot be stored."""
         added = await self.neon.fetchval(
-            "INSERT INTO inbound_messages (provider_message_id, kind, payload, sent_at) VALUES ($1, $2, $3::jsonb, $4) "
+            "INSERT INTO inbound_messages (provider_message_id, kind, payload, sent_at, user_id) VALUES ($1, $2, $3::jsonb, $4, $5) "
             "ON CONFLICT (provider_message_id) DO NOTHING RETURNING TRUE",
-            message_id or f"api:{uuid.uuid4()}", kind, json.dumps(payload), sent_at or datetime.now(timezone.utc),
+            message_id or f"api:{uuid.uuid4()}", kind, json.dumps(payload), sent_at or datetime.now(timezone.utc), user_id,
         )
         if added:
             for bell in self._bells:
@@ -201,11 +177,10 @@ class Inbox:
             await self.neon.execute(
                 "UPDATE inbound_messages SET payload = $2::jsonb WHERE id = $1", message["id"], json.dumps(prepared)
             )
-        pool = await self.neon.get_pool()
-        async with pool.acquire() as conn, conn.transaction():
-            reply = await self._handler.answer(message, Transaction(conn))
+        async with open_transaction(self.neon) as db:
+            reply = await self._handler.answer(message, db)
             # `attempts` is the proof that the message is still ours. If it is not, nothing is saved.
-            done = await conn.fetchval(
+            done = await db.fetchval(
                 "UPDATE inbound_messages SET status = 'done', reply_text = $3, attempts = 0, last_error = NULL, "
                 "payload = CASE WHEN $3::text IS NULL THEN NULL ELSE jsonb_build_object('from', payload->'from') END "
                 "WHERE id = $1 AND attempts = $2 AND status = 'processing' RETURNING TRUE",

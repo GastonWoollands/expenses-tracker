@@ -43,14 +43,14 @@ def service(monkeypatch):
     svc = module.WhatsAppService()
     svc.asked, svc.stored, svc.users = [], [], {"34600000000": "user-1"}
 
-    async def reply(user_id, message, sent_on, voice=False, db=None, message_id=None):
+    async def reply(db, user_id, message, sent_on, voice=False, message_id=None):
         svc.asked.append((user_id, message, sent_on, voice))
         return "Expense saved!"
 
     async def user(self, phone):
         return svc.users.get(phone)
 
-    async def add(message_id, kind, payload, sent_at):
+    async def add(message_id, kind, payload, sent_at, user_id):
         svc.stored.append({"id": message_id, "kind": kind, "payload": payload, "sent_at": sent_at})
 
     monkeypatch.setattr(module, "expense_agent", SimpleNamespace(reply=reply))

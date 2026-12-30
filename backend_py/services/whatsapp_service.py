@@ -61,10 +61,13 @@ class WhatsAppService:
             logger.info("Ignoring unsupported message type: %s", kind)
             return None
 
-        if kind != "link" and not await self.access.user_by_phone(sender):
+        user_id = None if kind == "link" else await self.access.user_by_phone(sender)
+        if kind != "link" and not user_id:
             logger.warning("Message from a number that is not connected")
             return sender
-        await self.inbox.add(message.get("id") if signed else None, kind, payload, local_time_from_epoch(message.get("timestamp")))
+        await self.inbox.add(
+            message.get("id") if signed else None, kind, payload, local_time_from_epoch(message.get("timestamp")), user_id
+        )
         return None
 
     async def reply_to_stranger(self, number: str) -> None:
@@ -116,11 +119,11 @@ class WhatsAppService:
             return STRANGER
         sent_on = message["sent_at"].astimezone(APP_TIMEZONE).date()
         if message["kind"] == "text":
-            return await expense_agent.reply(user_id, payload["text"], sent_on, db=db, message_id=message["id"])
+            return await expense_agent.reply(db, user_id, payload["text"], sent_on, message_id=message["id"])
 
         if not payload["heard"]:
             return NOT_HEARD
-        reply = await expense_agent.reply(user_id, payload["heard"], sent_on, voice=True, db=db, message_id=message["id"])
+        reply = await expense_agent.reply(db, user_id, payload["heard"], sent_on, voice=True, message_id=message["id"])
         # Nobody checked the transcription, so the user always sees what was heard.
         doubt = " No se oía muy bien." if payload["unclear"] else ""
         return f"{reply}\n\nHe oído: «{shorten(payload['heard'], MAX_HEARD, placeholder='…')}».{doubt}"

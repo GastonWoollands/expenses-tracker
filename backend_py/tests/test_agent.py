@@ -15,6 +15,7 @@ from google.genai import types
 
 from agent import service as module
 from agent.service import ExpenseAgent
+from database.transaction import open_transaction
 from tests.test_database import run, spend
 from utils.gemini import HTTP_OPTIONS
 
@@ -63,17 +64,20 @@ def results(request):
     return [json.loads(s["result"][0]["text"]) for s in request["input"] if s["type"] == "function_result"]
 
 
-def agent(db):
-    async def pool():
-        return db.pool
+class Guita:
+    """The agent as it is used: each message in its own transaction."""
 
-    db.get_read_only_pool = pool
-    return ExpenseAgent(db)
+    def __init__(self, db):
+        self.db = db
+
+    async def reply(self, *args, **options):
+        async with open_transaction(self.db) as transaction:
+            return await ExpenseAgent().reply(transaction, *args, **options)
 
 
 async def prepared(db):
     await db.execute("INSERT INTO categories (user_id, name, type) VALUES (NULL, 'Health', 'expense'), (NULL, 'Food', 'expense')")
-    return agent(db)
+    return Guita(db)
 
 
 async def rows(db, user="u"):
@@ -383,12 +387,12 @@ def test_reports_read_the_database(model):
     run(scenario)
 
 
-def test_a_retry_from_the_queue_starts_from_zero(model, monkeypatch):
+def test_a_retry_from_the_queue_starts_from_zero(model):
     """The second time the model may do something else: only that counts."""
     async def scenario(db):
         from services.whatsapp_service import WhatsAppService
 
-        monkeypatch.setattr("services.whatsapp_service.expense_agent", await prepared(db))
+        await prepared(db)
         await db.execute("UPDATE users SET phone_number = '+34600000000' WHERE id = 'u'")
         await db.execute("INSERT INTO invitations (email, user_id) VALUES ('a@example.com', 'u') ON CONFLICT DO NOTHING")
         service, sent = WhatsAppService(db), []

@@ -11,6 +11,8 @@ from typing import List, Optional, Dict, Any
 from agent.service import FAILED, expense_agent
 from models.user import User
 from auth.firebase_auth import get_current_user
+from database.neon_client import get_neon
+from database.transaction import open_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,8 @@ async def query_expenses(
     """
     
     try:
-        answer = await expense_agent.reply(current_user.uid, request.question, can_write=False)
+        async with open_transaction(get_neon()) as db:
+            answer = await expense_agent.reply(db, current_user.uid, request.question, can_write=False)
     except Exception as e:
         logger.error("Chat failed: %s", type(e).__name__)
         answer = FAILED

@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import os
-from collections import defaultdict
 from datetime import date
 from typing import Any, Dict, List, Optional
 
@@ -14,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from config.categories import BOT_CATEGORIES
 from config.settings import local_now
+from database.transaction import Transaction
 from services.expense_service import ExpenseService
 from utils.gemini import get_gemini_client
 
@@ -59,33 +59,24 @@ def _text(kind: str, text: str) -> Dict[str, Any]:
 
 
 class ExpenseAgent:
-    def __init__(self, neon: Any = None):
-        self._neon = neon
-        self._turn: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-
-    def _database(self) -> Any:
-        if self._neon is None:
-            from database.neon_client import get_neon
-
-            self._neon = get_neon()
-        return self._neon
-
     async def reply(
-        self, user_id: str, message: str, sent_on: Optional[date] = None, voice: bool = False,
-        can_write: bool = True, db: Any = None, message_id: Any = None,
+        self, db: Transaction, user_id: str, message: str, sent_on: Optional[date] = None, voice: bool = False,
+        can_write: bool = True, message_id: Any = None,
     ) -> str:
         """
         Do what the message asks and return the answer.
 
-        Raises if it cannot finish. To write, `db` must be an open transaction, so that a
-        failure leaves nothing half done. `message_id` is the message of the queue.
+        Raises if it cannot finish: rolling back `db` then leaves nothing half done.
+        `message_id` is the message of the queue it comes from.
         """
         message = message.strip()
         if len(message) > MAX_MESSAGE_LENGTH:
             return TOO_LONG
-        # The web chat and WhatsApp share the memory of the conversation.
-        async with self._turn[user_id], asyncio.timeout(MAX_SECONDS):
-            return await self._reply(db or self._database(), user_id, message, sent_on, voice, can_write, message_id)
+        async with asyncio.timeout(MAX_SECONDS):
+            # One message of each user at a time until it is committed: a correction sees the expense
+            # it corrects, and the web chat and WhatsApp share the memory of the conversation.
+            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", user_id)
+            return await self._reply(db, user_id, message, sent_on, voice, can_write, message_id)
 
     async def _reply(
         self, neon: Any, user_id: str, message: str, sent_on: Optional[date], voice: bool, can_write: bool, message_id: Any

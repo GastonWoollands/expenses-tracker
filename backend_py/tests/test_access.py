@@ -103,7 +103,7 @@ def bot(monkeypatch):
     async def nobody(self, phone):
         return None
 
-    async def add(message_id, kind, payload, sent_at):
+    async def add(message_id, kind, payload, sent_at, user_id):
         svc.stored.append(kind)
         reply = await svc.answer({"id": 1, "kind": kind, "payload": payload, "sent_at": sent_at}, "db")
         if reply:

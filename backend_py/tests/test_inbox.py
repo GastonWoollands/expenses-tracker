@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.query_executor import QueryExecutor
+from database.transaction import open_transaction
 from models.expense import ExpenseCreate
 from services import inbox as module
 from services.expense_service import ExpenseService
@@ -58,10 +59,6 @@ class Handler:
 
 
 def queue(db):
-    async def pool():
-        return db.pool
-
-    db.get_read_only_pool = pool
     handler = Handler()
     return Inbox(handler, db), handler
 
@@ -85,6 +82,9 @@ async def drain(db, inbox, limit=20):
         if not await inbox.work_once():
             return
     raise AssertionError("The queue never ends")
+
+
+RELEASE = Inbox._release
 
 
 @pytest.fixture(autouse=True)
@@ -232,10 +232,34 @@ def test_two_workers_on_the_same_message_save_it_once():
     run(scenario)
 
 
+def test_an_orderly_stop_leaves_the_message_ready_for_the_next_process(monkeypatch):
+    monkeypatch.setattr(Inbox, "_release", RELEASE)
+
+    async def scenario(db):
+        inbox, handler = queue(db)
+        await write(inbox, "pan")
+        started, answer = asyncio.Event(), handler.answer
+
+        async def slow(message, db):
+            await answer(message, db)
+            started.set()
+            await asyncio.sleep(60)
+
+        handler.answer = slow
+        await inbox.start()
+        await started.wait()
+        await inbox.stop()
+        assert await expenses(db) == []
+        handler.answer = answer
+        assert await inbox.work_once()  # without waiting for the lease
+        assert await expenses(db) == ["pan"] and handler.sent == ["saved 1"]
+
+    run(scenario)
+
+
 def test_a_report_sees_what_the_message_has_just_written_and_cannot_write():
     async def scenario(db):
-        async with db.pool.acquire() as conn, conn.transaction():
-            inside = module.Transaction(conn)
+        async with open_transaction(db) as inside:
             await inside.execute("UPDATE users SET name = 'new' WHERE id = 'u'")
             reports = QueryExecutor(inside)
             assert await reports.execute("SELECT name FROM users WHERE id = $1", ["u"]) == [{"name": "new"}]
