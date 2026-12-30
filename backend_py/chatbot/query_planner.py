@@ -49,7 +49,7 @@ class QueryPlanner:
         unknown = [c for c in spec.categories if c.lower() not in spellings]
         if unknown:
             # Leaving it out would present a partial figure as the full answer.
-            raise UnsupportedQuestion(f"You don't have a category called {', '.join(unknown)}.")
+            raise UnsupportedQuestion(f"No tienes ninguna categoría llamada {', '.join(unknown)}.")
         requested = dict.fromkeys(c.lower() for c in spec.categories)
         spec.categories = [name for key in requested for name in spellings[key]]
         logger.info("Planned query: operation=%s", spec.operation)

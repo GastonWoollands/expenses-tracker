@@ -58,7 +58,7 @@ def _budget_month(spec: QuerySpec, today: date) -> Tuple[date, date]:
     first = (spec.date_from or spec.date_to or today).replace(day=1)
     following = (first + timedelta(days=32)).replace(day=1)
     if spec.date_to and not first <= spec.date_to < following:
-        raise UnsupportedQuestion("I can only check budgets one month at a time.")
+        raise UnsupportedQuestion("Solo puedo mirar los presupuestos de un mes cada vez.")
     return first, following
 
 
@@ -68,8 +68,8 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
         raise ValueError("user_id is required")
     if spec.operation == "unsupported":
         raise UnsupportedQuestion(
-            "I can only answer questions about your expenses, income and budgets. "
-            "Could you rephrase it?"
+            "Solo sé responder sobre tus gastos, ingresos y presupuestos. "
+            "¿Me lo preguntas de otra forma?"
         )
 
     args = _Args([user_id])

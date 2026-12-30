@@ -11,7 +11,7 @@ from collections import defaultdict
 from services.access_service import AccessService, link_code_in
 from services.expense_service import ExpenseService
 from models.expense import ExpenseCreate
-from config.settings import DEFAULT_CURRENCY, local_date_from_epoch
+from config.settings import DEFAULT_CURRENCY, local_date_from_epoch, local_now
 from config.transcription import VOICE_CONFIRMATION_ENABLED
 from services.whatsapp_client import WhatsAppApiError, WhatsAppClient
 from services.voice_session_store import (
@@ -21,6 +21,7 @@ from services.voice_session_store import (
 )
 from utils.audio_transcription import transcribe_audio_bytes, TranscriptionResult
 from utils.transcription_normalizer import normalize_expense_transcription
+from utils.spanish import format_amount, format_category, format_day
 from utils.llm_classifier import classify_expense as classify_expense_llm
 
 logger = logging.getLogger(__name__)
@@ -153,20 +154,12 @@ class WhatsAppService:
     def _build_confirmation_message(
         self, transcription: TranscriptionResult, normalized_text: str, updated: bool = False
     ) -> str:
-        lines = []
-        if updated:
-            lines.append("Updated transcription.")
-        lines.append(f'I heard: "{normalized_text}"')
-        if transcription.is_low_confidence:
-            lines.append("Note: transcription confidence is low.")
-        lines.extend(
-            [
-                "",
-                "Is this correct?",
-                "Reply YES to save, or send the corrected text.",
-            ]
+        heard = "Ahora he entendido" if updated else "He entendido"
+        doubt = " No se oía muy bien." if transcription.is_low_confidence else ""
+        return (
+            f"{heard}: «{normalized_text}».{doubt}\n\n"
+            "¿Lo guardo? Responde «sí», o escríbeme el gasto corregido."
         )
-        return "\n".join(lines)
 
     async def _handle_pending_confirmation(
         self,
@@ -190,21 +183,20 @@ class WhatsAppService:
         audio_obj = message.get("audio") or message.get("voice")
         if not audio_obj:
             await self.send_whatsapp_reply(
-                from_number, "Sorry, I couldn't process the audio message."
+                from_number, "No he podido abrir la nota de voz. Vuelve a enviarla o escríbeme el gasto."
             )
             return
 
         media_id = audio_obj.get("id")
         if not media_id:
             await self.send_whatsapp_reply(
-                from_number, "Sorry, I couldn't process the audio message."
+                from_number, "No he podido abrir la nota de voz. Vuelve a enviarla o escríbeme el gasto."
             )
             return
 
         try:
             had_pending = voice_session_store.get_pending(from_number) is not None
 
-            await self.send_whatsapp_reply(from_number, "Transcribing audio...")
             audio_bytes = await self.client.download_media(media_id)
 
             transcription = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes)
@@ -249,7 +241,7 @@ class WhatsAppService:
             logger.error("Error processing %s message: %s", message_type, e)
             await self.send_whatsapp_reply(
                 from_number,
-                "Sorry, I couldn't understand the audio. Please try again or type your expense.",
+                "No he entendido la nota de voz. Vuelve a enviarla o escríbeme el gasto.",
             )
 
     async def _process_expense_text(
@@ -269,7 +261,7 @@ class WhatsAppService:
         if not result or result.get("category") is None:
             await self.send_whatsapp_reply(
                 from_number,
-                f'Sorry, I couldn\'t process that expense. You said: "{message_text}". Please try again.',
+                "No he entendido el gasto y no lo he guardado. Escríbelo así: «8,40 farmacia».",
             )
             return
 
@@ -288,30 +280,24 @@ class WhatsAppService:
         if amount is None:
             await self.send_whatsapp_reply(
                 from_number,
-                f'Sorry, I couldn\'t extract the amount. You said: "{message_text}". Please try again with the amount.',
+                "Me falta el importe, así que no lo he guardado. Escríbelo así: «8,40 farmacia».",
             )
             return
 
         try:
             await self.save_expense_to_neon(user_id, category, amount, spent_on, description)
 
-            amount_str = f"{float(amount):.2f}"
-            desc = (description or "-").strip()
+            desc = (description or "").strip()
             if len(desc) > 120:
                 desc = desc[:120] + "…"
-
-            confirmation_msg = (
-                "Expense saved!\n"
-                f"- Category: {category}\n"
-                f"- Amount: {amount_str}\n"
-                f"- Date: {spent_on}\n"
-                f"- Description: {desc}"
-            )
+            day = format_day(spent_on, local_now().date())
+            detail = f"{desc[0].upper()}{desc[1:]}, {day}" if desc else day.capitalize()
+            confirmation_msg = f"Apuntado: {format_amount(amount)} en {format_category(category)}.\n{detail}."
             await self.send_whatsapp_reply(from_number, confirmation_msg)
 
         except Exception as e:
             logger.error("Error saving expense: %s", e)
-            await self.send_whatsapp_reply(from_number, "Sorry, I couldn't save that expense. Please try again.")
+            await self.send_whatsapp_reply(from_number, "No he podido guardar ese gasto. Vuelve a enviármelo en un momento.")
 
     async def process_whatsapp_message(self, message: dict):
         from_number = None
@@ -368,7 +354,7 @@ class WhatsAppService:
             logger.error("Error processing WhatsApp message: %s", e)
             if from_number:
                 await self.send_whatsapp_reply(
-                    from_number, "Sorry, something went wrong with that message. Please try again."
+                    from_number, "Algo ha fallado con ese mensaje. Vuelve a enviármelo en un momento."
                 )
 
 
