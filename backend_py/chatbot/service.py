@@ -39,12 +39,11 @@ class ChatbotService:
     """Main service for expense query chatbot."""
 
     GREETING_RESPONSE = (
-        "Hello! I can help you understand your expenses. Try asking me:\n"
-        "- How much did I spend this month?\n"
-        "- What are my top spending categories?\n"
-        "- Show me my food expenses\n"
-        "- Compare this month to last month\n\n"
-        "Or just tell me about an expense to log it!"
+        "¡Hola! Escríbeme un gasto y lo apunto: «8,40 farmacia» o «ayer 23 € cena».\n\n"
+        "También puedes preguntarme:\n"
+        "- ¿Cuánto he gastado este mes?\n"
+        "- ¿En qué gasto más?\n"
+        "- Compara este mes con el anterior"
     )
 
     def __init__(self, neon_client=None):
@@ -68,6 +67,9 @@ class ChatbotService:
             self.executor = QueryExecutor(self._neon_client)
         return self.executor
 
+    async def category_names(self, user_id: str) -> List[str]:
+        return await self._get_executor().category_names(user_id)
+
     async def process_message(
         self,
         text: str,
@@ -87,7 +89,7 @@ class ChatbotService:
         """
         if not text or not text.strip():
             return ChatResponse(
-                answer="Please send a message.",
+                answer="Escríbeme un gasto o una pregunta.",
                 intent="unknown",
             )
 
@@ -96,7 +98,7 @@ class ChatbotService:
 
         if len(text) > MAX_MESSAGE_LENGTH:
             return ChatResponse(
-                answer="That message is too long. Please try a shorter one.",
+                answer="Ese mensaje es demasiado largo. Escríbeme uno más corto.",
                 intent="unknown",
                 error="Message too long",
             )
@@ -119,9 +121,9 @@ class ChatbotService:
 
         if intent == "unknown":
             return ChatResponse(
-                answer="I'm not sure what you're asking. You can:\n"
-                "- Ask about your expenses (e.g., 'How much did I spend this month?')\n"
-                "- Log an expense (e.g., 'Spent 25 on lunch')",
+                answer="No te he entendido. Puedes:\n"
+                "- Apuntar un gasto: «8,40 farmacia»\n"
+                "- Preguntar: «¿Cuánto he gastado este mes?»",
                 intent="unknown",
             )
 
@@ -150,14 +152,14 @@ class ChatbotService:
             return ChatResponse(answer=str(e), intent="query")
         except TimeoutError:
             return ChatResponse(
-                answer="The query took too long. Please try a simpler question.",
+                answer="He tardado demasiado en buscarlo. Prueba con una pregunta más sencilla.",
                 intent="query",
                 error="Query timeout",
             )
         except Exception:
             logger.exception("Error processing query")
             return ChatResponse(
-                answer="Sorry, I encountered an error processing your request. Please try again.",
+                answer="No he podido responder a eso. Vuelve a preguntármelo en un momento.",
                 intent="query",
                 error="Query failed",
             )

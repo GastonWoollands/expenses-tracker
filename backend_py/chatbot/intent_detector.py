@@ -64,8 +64,10 @@ class IntentDetector:
         looks_like_expense = any(
             p.search(text) for p in self._expense_compiled
         ) or self._has_amount_pattern(self.DATE_NUMBERS.sub(" ", text))
-        is_question = any(p.search(text) for p in self._question_compiled)
-        return "expense" if looks_like_expense and not is_question else "query"
+        return "expense" if looks_like_expense and not self.is_question(text) else "query"
+
+    def is_question(self, text: str) -> bool:
+        return any(p.search(text) for p in self._question_compiled)
 
     def _has_amount_pattern(self, text: str) -> bool:
         """Check if text contains an amount pattern that suggests expense logging."""
