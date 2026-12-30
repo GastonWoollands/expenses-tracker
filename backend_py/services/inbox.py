@@ -22,10 +22,9 @@ from database.transaction import open_transaction
 
 logger = logging.getLogger(__name__)
 
-WORKERS = 3
+WORKERS = 5  # some may be waiting for a voice note to be transcribed
 LEASE_SECONDS = 60
 RENEW_SECONDS = 20
-MAX_SECONDS = 300  # for one attempt, long voice notes included
 RETRY_SECONDS = (5, 20, 60)
 MAX_ATTEMPTS = len(RETRY_SECONDS) + 1
 KEEP_DAYS = 30
@@ -41,13 +40,20 @@ READY = """
 """
 
 
+def _storable(value: Any) -> Any:
+    """Without the characters Postgres rejects: Meta would send the same message for days."""
+    if isinstance(value, str):
+        return value.replace("\x00", "").encode("utf-8", "ignore").decode()
+    return {key: _storable(item) for key, item in value.items()} if isinstance(value, dict) else value
+
+
 class LostLease(Exception):
     """Another worker has the message now."""
 
 
 class Inbox:
     def __init__(self, handler: Any, neon: Any = None):
-        """`handler` has prepare(message), answer(message, db) and send(to, text)."""
+        """`handler` has prepare(message), answer(message, db), failed(message, db) and send(to, text)."""
         self._handler = handler
         self._neon = neon
         self._workers: List[asyncio.Task] = []
@@ -65,7 +71,7 @@ class Inbox:
         added = await self.neon.fetchval(
             "INSERT INTO inbound_messages (provider_message_id, kind, payload, sent_at, user_id) VALUES ($1, $2, $3::jsonb, $4, $5) "
             "ON CONFLICT (provider_message_id) DO NOTHING RETURNING TRUE",
-            message_id or f"api:{uuid.uuid4()}", kind, json.dumps(payload), sent_at or datetime.now(timezone.utc), user_id,
+            message_id or f"api:{uuid.uuid4()}", kind, json.dumps(_storable(payload)), sent_at or datetime.now(timezone.utc), user_id,
         )
         if added:
             for bell in self._bells:
@@ -73,6 +79,13 @@ class Inbox:
         else:
             logger.info("Message already received, skipping")
         return bool(added)
+
+    async def is_connecting(self, number: str) -> bool:
+        """Whether the message that connects this number is still waiting."""
+        return await self.neon.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM inbound_messages WHERE kind = 'link' "
+            "AND status IN ('pending', 'processing') AND payload->>'from' = $1)", number,
+        )
 
     async def start(self) -> None:
         self._bells = [asyncio.Event() for _ in range(WORKERS)]
@@ -125,11 +138,11 @@ class Inbox:
             return False
         renewing = asyncio.create_task(self._renew(message))
         try:
-            async with asyncio.timeout(MAX_SECONDS):
-                if message["status"] == "processing":
-                    message = await self._process(message)
-                if message["reply_text"]:
-                    await self._send(message)
+            # Every step has its own time limit, except transcribing, which takes what the note needs.
+            if message["status"] == "processing":
+                message = await self._process(message)
+            if message["reply_text"]:
+                await self._send(message)
         except LostLease:
             logger.warning("Message taken over by another worker")
         except asyncio.CancelledError:  # shutting down: the next process does not have to wait
@@ -174,9 +187,13 @@ class Inbox:
         prepared = await self._handler.prepare(message)  # the slow part: download and transcribe
         if prepared != message["payload"]:
             message = {**message, "payload": prepared}
-            await self.neon.execute(
-                "UPDATE inbound_messages SET payload = $2::jsonb WHERE id = $1", message["id"], json.dumps(prepared)
+            ours = await self.neon.fetchval(
+                "UPDATE inbound_messages SET payload = $3::jsonb "
+                "WHERE id = $1 AND attempts = $2 AND status = 'processing' RETURNING TRUE",
+                message["id"], message["attempts"], json.dumps(_storable(prepared)),
             )
+            if not ours:
+                raise LostLease()
         async with open_transaction(self.neon) as db:
             reply = await self._handler.answer(message, db)
             # `attempts` is the proof that the message is still ours. If it is not, nothing is saved.
@@ -216,6 +233,11 @@ class Inbox:
 
     async def _give_up(self, message: Dict[str, Any], error: str) -> Dict[str, Any]:
         """Nothing was saved, and the user is told."""
+        try:  # the conversation has to know, or "no, eran 12" would change an older expense
+            async with open_transaction(self.neon) as db:
+                await self._handler.failed(message, db)
+        except Exception as e:
+            logger.error("Failure not remembered: %s", type(e).__name__)
         await self.neon.execute(
             "UPDATE inbound_messages SET status = 'failed', attempts = 0, reply_text = $3, last_error = $4, "
             "locked_until = NULL, next_attempt_at = NOW() WHERE id = $1 AND attempts = $2 AND status = 'processing'",
@@ -224,7 +246,10 @@ class Inbox:
         return {**message, "status": "failed", "attempts": 0, "reply_text": None}  # sent in its own turn
 
     async def _release(self, message: Dict[str, Any]) -> None:
-        await self.neon.execute(
-            "UPDATE inbound_messages SET locked_until = NULL, attempts = GREATEST(attempts - 1, 0) "
-            "WHERE id = $1 AND attempts = $2", message["id"], message["attempts"],
-        )
+        try:
+            await self.neon.execute(
+                "UPDATE inbound_messages SET locked_until = NULL, attempts = GREATEST(attempts - 1, 0) "
+                "WHERE id = $1 AND attempts = $2", message["id"], message["attempts"],
+            )
+        except Exception as e:  # the lease will expire by itself
+            logger.warning("Message not released: %s", type(e).__name__)

@@ -62,7 +62,8 @@ class WhatsAppService:
             return None
 
         user_id = None if kind == "link" else await self.access.user_by_phone(sender)
-        if kind != "link" and not user_id:
+        # What is written just after the code waits for its turn, and by then the number is connected.
+        if kind != "link" and not user_id and not await self.inbox.is_connecting(sender):
             logger.warning("Message from a number that is not connected")
             return sender
         await self.inbox.add(
@@ -96,7 +97,15 @@ class WhatsAppService:
         payload = message["payload"]
         if message["kind"] != "audio" or "heard" in payload:
             return payload
-        audio = await self.client.download_media(payload["media"])
+        if not payload["media"]:
+            return {**payload, "heard": ""}
+        try:
+            audio = await self.client.download_media(payload["media"])
+        except WhatsAppApiError as e:
+            if e.is_temporary:
+                raise
+            logger.error("Voice note not available: %s", e)
+            return {**payload, "heard": ""}
         try:
             async with self._transcribing:
                 heard = await asyncio.to_thread(transcribe_audio_bytes, audio)
@@ -127,6 +136,14 @@ class WhatsAppService:
         # Nobody checked the transcription, so the user always sees what was heard.
         doubt = " No se oía muy bien." if payload["unclear"] else ""
         return f"{reply}\n\nHe oído: «{shorten(payload['heard'], MAX_HEARD, placeholder='…')}».{doubt}"
+
+    async def failed(self, message: Dict[str, Any], db: Any) -> None:
+        """The message was given up. The next one has to be understood knowing that."""
+        payload = message["payload"]
+        text = payload.get("text") or payload.get("heard")
+        user_id = await AccessService(db).user_by_phone(payload["from"])
+        if text and user_id:
+            await expense_agent.remember_failure(db, user_id, text, message["sent_at"].astimezone(APP_TIMEZONE).date())
 
     async def _link_phone(self, access: AccessService, number: str, code: str) -> Optional[str]:
         user = await access.link_phone(code, number)

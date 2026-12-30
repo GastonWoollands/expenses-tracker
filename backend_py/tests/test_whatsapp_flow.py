@@ -55,7 +55,11 @@ def service(monkeypatch):
 
     monkeypatch.setattr(module, "expense_agent", SimpleNamespace(reply=reply))
     monkeypatch.setattr(module.AccessService, "user_by_phone", user)
+    async def connecting(number):
+        return False
+
     monkeypatch.setattr(svc.inbox, "add", add)
+    monkeypatch.setattr(svc.inbox, "is_connecting", connecting)
     return svc
 
 
@@ -122,6 +126,17 @@ def test_silent_voice_note_never_reaches_the_agent(service, monkeypatch):
         raise ValueError("No speech in the audio")
 
     assert voice_note(service, monkeypatch, silent) == module.NOT_HEARD and service.asked == []
+
+
+@pytest.mark.parametrize("status, tried_again", [(404, False), (400, False), (500, True), (429, True), (401, True)])
+def test_a_voice_note_that_will_never_arrive_is_answered_at_once(service, status, tried_again):
+    service.client = meta(status, {})
+    note = {"kind": "audio", "payload": {"from": "34600000000", "media": "m"}}
+    if tried_again:
+        with pytest.raises(WhatsAppApiError):
+            asyncio.run(service.prepare(note))
+    else:
+        assert asyncio.run(service.prepare(note))["heard"] == ""
 
 
 def test_what_a_stranger_writes_is_not_stored(service):

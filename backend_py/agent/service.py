@@ -72,11 +72,25 @@ class ExpenseAgent:
         message = message.strip()
         if len(message) > MAX_MESSAGE_LENGTH:
             return TOO_LONG
+        await self._wait_turn(db, user_id)  # its time does not count for this message
         async with asyncio.timeout(MAX_SECONDS):
-            # One message of each user at a time until it is committed: a correction sees the expense
-            # it corrects, and the web chat and WhatsApp share the memory of the conversation.
-            await db.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", user_id)
             return await self._reply(db, user_id, message, sent_on, voice, can_write, message_id)
+
+    @staticmethod
+    async def _wait_turn(db: Transaction, user_id: str) -> None:
+        """One message of each user at a time until it is committed: a correction sees the expense
+        it corrects, and the web chat and WhatsApp share the memory of the conversation."""
+        await db.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", user_id)
+
+    async def remember_failure(self, db: Transaction, user_id: str, message: str, sent_on: date) -> None:
+        await self._wait_turn(db, user_id)
+        now = local_now()
+        memory = await Memory(db).load(user_id, now)
+        memory["turns"].append({
+            "at": now.isoformat(), "day": sent_on.isoformat(), "user": message[:MAX_MESSAGE_LENGTH],
+            "receipts": [], "message": FAILED,
+        })
+        await Memory(db).save(user_id, memory)
 
     async def _reply(
         self, neon: Any, user_id: str, message: str, sent_on: Optional[date], voice: bool, can_write: bool, message_id: Any

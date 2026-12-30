@@ -387,21 +387,73 @@ def test_reports_read_the_database(model):
     run(scenario)
 
 
+async def whatsapp(db):
+    """The whole service, with a guest who has asked for a code. `sent` is what it answers."""
+    from services.whatsapp_service import WhatsAppService
+
+    await db.execute("INSERT INTO invitations (email, user_id) VALUES ('a@example.com', 'u') ON CONFLICT DO NOTHING")
+    service = WhatsAppService(db)
+    service.sent = []
+
+    async def send(number, text):
+        service.sent.append(text)
+
+    async def write(text, message_id):
+        return await service.receive(
+            {"id": message_id, "from": "34600000000", "type": "text", "timestamp": "1798628400", "text": {"body": text}})
+
+    service.send, service.write = send, write
+    return service
+
+
+async def work(db, service):
+    for _ in range(12):
+        await db.execute("UPDATE inbound_messages SET next_attempt_at = NOW()")
+        if not await service.inbox.work_once():
+            return
+
+
+def test_an_expense_sent_right_after_the_code_is_not_lost(model):
+    async def scenario(db):
+        await prepared(db)
+        service = await whatsapp(db)
+        code, _ = await service.access.create_link_code("u")
+        assert await service.write("hola", "m0") == "34600000000"  # still a stranger
+        assert await service.write(f"Conectar Guita {code}", "m1") is None
+        assert await service.write("8,40 farmacia", "m2") is None
+        model.script = [calls(RECORD), says()]
+        await work(db, service)
+        assert len(await rows(db)) == 1
+        assert "conectado" in service.sent[0] and service.sent[1].startswith("Expense saved!")
+
+    run(scenario)
+
+
+def test_the_conversation_knows_about_a_message_that_was_given_up(model):
+    """Otherwise "no, eran 12" would change the expense before it."""
+    async def scenario(db):
+        await prepared(db)
+        service = await whatsapp(db)
+        await db.execute("UPDATE users SET phone_number = '+34600000000' WHERE id = 'u'")
+        await service.write("8,40 farmacia", "m1")
+        await service.write("no, eran 12", "m2")
+        model.script = [RuntimeError("Gemini is down")] * 4 + [says("¿Qué gasto?")]
+        await work(db, service)
+        assert "¿Qué gasto?" in service.sent
+        first = [s["content"][0]["text"] for s in model.requests[-1]["input"][:2]]
+        assert "8,40 farmacia" in first[0] and "<changes_made>none<" in first[0] and first[1] == module.FAILED
+
+    run(scenario)
+
+
 def test_a_retry_from_the_queue_starts_from_zero(model):
     """The second time the model may do something else: only that counts."""
     async def scenario(db):
-        from services.whatsapp_service import WhatsAppService
-
         await prepared(db)
         await db.execute("UPDATE users SET phone_number = '+34600000000' WHERE id = 'u'")
-        await db.execute("INSERT INTO invitations (email, user_id) VALUES ('a@example.com', 'u') ON CONFLICT DO NOTHING")
-        service, sent = WhatsAppService(db), []
-
-        async def send(number, text):
-            sent.append(text)
-
-        service.send = send
-        assert await service.receive({"id": "m1", "from": "34600000000", "type": "text", "text": {"body": "8,40 farmacia y 5 pan"}}) is None
+        service = await whatsapp(db)
+        sent = service.sent
+        assert await service.write("8,40 farmacia y 5 pan", "m1") is None
         bread = ("record_expense", {"amount_said": "5", "amount": 5, "category": "Food", "description": "pan"})
         model.script = [calls(RECORD, bread), RuntimeError("Gemini is down"),
                         calls(bread, ("find_expenses", {})), calls(RECORD), says()]

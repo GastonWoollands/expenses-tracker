@@ -36,6 +36,11 @@ class WhatsAppApiError(Exception):
     def is_auth_error(self) -> bool:
         return self.status == 401 or self.code == AUTH_ERROR_CODE
 
+    @property
+    def is_temporary(self) -> bool:
+        """Whether trying again can work. A new token can be set meanwhile."""
+        return self.status >= 500 or self.status in (408, 429) or self.is_auth_error
+
 
 def _raise_for_error(response: httpx.Response) -> None:
     if response.is_success:

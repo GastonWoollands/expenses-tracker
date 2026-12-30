@@ -2,7 +2,9 @@
 Chatbot API router for expense queries.
 """
 
+import asyncio
 import logging
+from collections import defaultdict
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
@@ -15,6 +17,11 @@ from database.neon_client import get_neon
 from database.transaction import open_transaction
 
 logger = logging.getLogger(__name__)
+
+# Each answer holds a database connection while the model thinks. The rest wait here without one.
+MAX_CHATS = 4
+chats = asyncio.Semaphore(MAX_CHATS)
+chat_of: Dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
 
 router = APIRouter(prefix="/api/v1/chatbot", tags=["chatbot"])
 
@@ -52,7 +59,7 @@ async def query_expenses(
     """
     
     try:
-        async with open_transaction(get_neon()) as db:
+        async with chat_of[current_user.uid], chats, open_transaction(get_neon()) as db:
             answer = await expense_agent.reply(db, current_user.uid, request.question, can_write=False)
     except Exception as e:
         logger.error("Chat failed: %s", type(e).__name__)

@@ -109,6 +109,9 @@ def bot(monkeypatch):
         if reply:
             await send(payload["from"], reply)
 
+    async def nobody_connecting(number):
+        return False
+
     async def say(text, signed):
         stranger = await svc.receive({"id": "m", "from": "34600000000", "type": "text", "text": {"body": text}}, signed)
         if stranger:
@@ -118,6 +121,7 @@ def bot(monkeypatch):
     monkeypatch.setattr(whatsapp.AccessService, "link_phone", link)
     monkeypatch.setattr(whatsapp.AccessService, "user_by_phone", nobody)
     monkeypatch.setattr(svc.inbox, "add", add)
+    monkeypatch.setattr(svc.inbox, "is_connecting", nobody_connecting)
     whatsapp.stranger_replies.clear()
     svc.say = lambda text, signed=True: asyncio.run(say(text, signed))
     return svc

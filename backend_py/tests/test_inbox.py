@@ -29,7 +29,7 @@ class Handler:
     """Writes down one expense per word. `fail` says at which step it breaks, and how."""
 
     def __init__(self):
-        self.sent, self.fail, self.prepared, self.answered = [], {}, 0, []
+        self.sent, self.fail, self.prepared, self.answered, self.given_up = [], {}, 0, [], []
 
     def step(self, name):
         if self.fail.get(name):
@@ -51,6 +51,10 @@ class Handler:
         self.step("before commit")
         self.answered.append(message["payload"]["text"])
         return f"saved {len(words)}"
+
+    async def failed(self, message, db):
+        self.given_up.append(message["payload"]["text"])
+        self.step("failed")
 
     async def send(self, number, text):
         self.step("send")
@@ -130,11 +134,11 @@ def test_after_several_failures_the_user_is_told_and_nothing_is_saved():
         inbox, handler = queue(db)
         await write(inbox, "pan café")
         await write(inbox, "bus", "m2", seconds=5)
-        handler.fail = {"first write": [ConnectionError("secret text")] * MAX_ATTEMPTS}
+        handler.fail = {"first write": [ConnectionError("secret text")] * MAX_ATTEMPTS, "failed": ValueError()}
         await drain(db, inbox)
         assert await expenses(db) == ["bus"] and sorted(handler.sent) == sorted([module.FAILED, "saved 1"])
         row = await db.fetchrow("SELECT * FROM inbound_messages WHERE provider_message_id = 'm1'")
-        assert (row["status"], row["last_error"]) == ("failed", "ConnectionError")
+        assert (row["status"], row["last_error"]) == ("failed", "ConnectionError") and handler.given_up == ["pan café"]
 
     run(scenario)
 
@@ -253,6 +257,88 @@ def test_an_orderly_stop_leaves_the_message_ready_for_the_next_process(monkeypat
         handler.answer = answer
         assert await inbox.work_once()  # without waiting for the lease
         assert await expenses(db) == ["pan"] and handler.sent == ["saved 1"]
+
+    run(scenario)
+
+
+def test_the_server_stops_even_if_the_database_is_down(monkeypatch):
+    monkeypatch.setattr(Inbox, "_release", RELEASE)
+
+    async def scenario(db):
+        inbox, handler = queue(db)
+        await write(inbox, "pan")
+        started, execute = asyncio.Event(), db.execute
+
+        async def slow(message, db):
+            started.set()
+            await asyncio.sleep(60)
+
+        async def down(*args):
+            raise ConnectionError()
+
+        handler.answer = slow
+        await inbox.start()
+        await started.wait()
+        db.execute = down
+        await asyncio.wait_for(inbox.stop(), 5)
+        db.execute = execute
+
+    run(scenario)
+
+
+def test_who_lost_the_message_does_not_write_its_text_back():
+    async def scenario(db):
+        inbox, handler = queue(db)
+        await write(inbox, "pan")
+        started, go, prepare = asyncio.Event(), asyncio.Event(), handler.prepare
+
+        async def slow(message):
+            if not started.is_set():
+                started.set()
+                await go.wait()
+            return await prepare(message)
+
+        handler.prepare = slow
+        first = asyncio.create_task(inbox.work_once())
+        await started.wait()
+        await later(db)
+        await inbox.work_once()
+        go.set()
+        await first
+        assert await db.fetchval("SELECT payload IS NULL FROM inbound_messages") and handler.sent == ["saved 1"]
+
+    run(scenario)
+
+
+def test_text_that_postgres_rejects_is_stored_without_it():
+    async def scenario(db):
+        inbox, handler = queue(db)
+        assert await write(inbox, "pan\x00 caf\ud83dé")
+        await drain(db, inbox)
+        assert await expenses(db) == ["pan", "café"]
+
+    run(scenario)
+
+
+def test_the_web_does_not_wait_for_the_bot_to_edit_an_expense(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "get_neon", lambda: shared["db"])
+    shared = {}
+
+    async def scenario(db):
+        shared["db"] = db
+        expense = await db.fetchval(
+            "INSERT INTO transactions (user_id, account_id, type, amount, description) VALUES ('u', $1, 'expense', 5, 'pan') RETURNING id", db.account)
+        user = SimpleNamespace(uid="u")
+        async with open_transaction(db) as bot:
+            await bot.execute("UPDATE transactions SET amount = 6 WHERE id = $1", expense)
+            with pytest.raises(main.HTTPException) as busy:
+                await asyncio.wait_for(main.delete_expense(str(expense), user), 10)
+            assert busy.value.status_code == 409
+        assert (await main.update_expense(str(expense), main.ExpenseUpdate(amount=7), user)).amount == 7
+        await main.delete_expense(str(expense), user)
+        assert (await main.restore_expense(str(expense), user)).amount == 7
 
     run(scenario)
 
