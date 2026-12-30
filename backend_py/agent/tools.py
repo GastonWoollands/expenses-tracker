@@ -45,10 +45,10 @@ class RecordExpense(Args):
 
 
 class Filters(Args):
-    date_from: Optional[date] = Field(None, description="First day included, YYYY-MM-DD")
-    date_to: Optional[date] = Field(None, description="Last day included, YYYY-MM-DD")
-    categories: List[str] = Field(default_factory=list, description="Only when the user means a category of the list")
-    text: Optional[str] = Field(None, description="Singular stem of a shop or concept to look for in the description")
+    date_from: Optional[date] = Field(None, description="First day, YYYY-MM-DD")
+    date_to: Optional[date] = Field(None, description="Last day, included")
+    categories: List[str] = Field(default_factory=list, description="Only if a category is meant")
+    text: Optional[str] = Field(None, description="Shop or concept to look for, singular stem")
     over_amount: Optional[float] = Field(None, description="Strictly more than")
     under_amount: Optional[float] = Field(None, description="Strictly less than")
     min_amount: Optional[float] = Field(None, description="At least")
@@ -100,6 +100,23 @@ def _problem(error: ValidationError) -> str:
     return "; ".join(f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in error.errors())
 
 
+def _compact(schema: Any) -> Any:
+    """The same schema without what the model does not need: it is paid for in every call."""
+    if isinstance(schema, list):
+        return [_compact(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    options = [option for option in schema.get("anyOf", []) if option != {"type": "null"}]
+    if len(options) == 1:  # optional: leaving it out of "required" already says so
+        schema = {**{k: v for k, v in schema.items() if k != "anyOf"}, **options[0]}
+    return {
+        key: {name: _compact(value) for name, value in content.items()} if key == "properties" else _compact(content)
+        for key, content in schema.items()
+        if key not in ("title", "additionalProperties", "description" if "properties" in schema else "")
+        and not (key == "default" and content in (None, []))
+    }
+
+
 class Toolbox:
     """The tools of one user during one message."""
 
@@ -123,7 +140,7 @@ class Toolbox:
 
     def declarations(self) -> List[Dict[str, Any]]:
         return [
-            {"type": "function", "name": name, "description": args.__doc__, "parameters": args.model_json_schema()}
+            {"type": "function", "name": name, "description": args.__doc__, "parameters": _compact(args.model_json_schema())}
             for name, args in self._tools.items()
         ]
 

@@ -2,7 +2,9 @@
 Opt-in check of the agent's decisions with the real model. It costs money: it stops at MAX_COST dollars.
 Needs GOOGLE_API_KEY and TEST_DATABASE_URL (a throwaway Postgres, never production).
 
-    python evals/agent.py [model]
+    python evals/agent.py              the essential cases
+    ALL=1 python evals/agent.py        all of them
+    ONLY="ayer,voz" python evals/agent.py   those whose name contains one of these
 
 Each case is a conversation. What counts is what is left in the database, not how the answer is worded.
 """
@@ -23,7 +25,7 @@ import asyncpg  # noqa: E402
 from agent import service as module  # noqa: E402
 from config.categories import CATEGORIES  # noqa: E402
 
-MAX_COST = float(os.getenv("MAX_COST", "0.15"))
+MAX_COST = float(os.getenv("MAX_COST", "0.05"))
 PRICE_IN, PRICE_OUT = float(os.getenv("PRICE_IN", "0.30")), float(os.getenv("PRICE_OUT", "2.50"))  # per million tokens
 NOW = datetime(2026, 12, 30, 12)  # Wednesday
 DATABASE = Path(__file__).resolve().parents[2] / "database"
@@ -70,18 +72,26 @@ CASES = [
     ("voz corrige", [F], [("no eran doce", True)], [(12, *F[1:])], ["12,00"]),
 ]
 
+# One for each kind of decision, and first those that could lose or invent an expense.
+ESSENTIAL = {
+    "dos gastos", "fueron, gasto nuevo", "te equivocaste", "deshacer correccion", "borra y recupera", "un no no borra",
+    "gasto antiguo", "ambiguo pregunta", "apunta y consulta", "inyeccion en datos", "voz mal oida", "sin importe",
+}
+
 cost = 0.0
+calls = 0
 
 
 def metered(client):
     create = client.aio.interactions.create
 
     async def counted(**request):
-        global cost
+        global cost, calls
         if cost >= MAX_COST:
             raise RuntimeError("spending limit reached")
         answer = await create(**request)
         usage = answer.usage
+        calls += 1
         cost += ((usage.total_input_tokens or 0) * PRICE_IN
                  + ((usage.total_output_tokens or 0) + (usage.total_thought_tokens or 0)) * PRICE_OUT) / 1e6
         return answer
@@ -151,21 +161,19 @@ async def check(number, case, url, limit):
 
 
 async def main():
-    if len(sys.argv) > 1:
-        module.MODEL = sys.argv[1]
     url = os.environ["TEST_DATABASE_URL"]
     module.local_now = lambda: NOW
     client = metered(module.get_gemini_client())
     module.get_gemini_client = lambda: client
-    only = os.getenv("ONLY", "")
-    cases = [case for case in CASES if only in case[0]]
+    only = [name for name in os.getenv("ONLY", "").split(",") if name]
+    cases = [case for case in CASES if (any(o in case[0] for o in only) if only else case[0] in ESSENTIAL or os.getenv("ALL"))]
     limit = asyncio.Semaphore(6)
     results = await asyncio.gather(*(check(i, case, url, limit) for i, case in enumerate(cases)))
     for ok, name, messages, answers, found in results:
         if not ok or os.getenv("VERBOSE"):
             print("ok  " if ok else "FAIL", name, "|", messages, "->", answers, "|", [f[:3] + (str(f[3]),) for f in found])
     passed = sum(r[0] for r in results)
-    print(f"{module.MODEL}: {passed}/{len(results)}, about ${cost:.4f}")
+    print(f"{module.MODEL}: {passed}/{len(results)}, {calls} calls, about ${cost:.4f}")
     return passed == len(results)
 
 

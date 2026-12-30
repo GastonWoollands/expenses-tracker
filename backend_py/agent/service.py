@@ -23,6 +23,7 @@ from .tools import Toolbox
 logger = logging.getLogger(__name__)
 
 MODEL = os.getenv("GEMINI_MODEL_AGENT", "gemini-3.5-flash-lite")
+THINKING = os.getenv("GEMINI_THINKING_AGENT", "minimal")
 MAX_STEPS = 6
 MAX_SECONDS = 60
 MAX_MESSAGE_LENGTH = 1000
@@ -141,7 +142,7 @@ class ExpenseAgent:
                 input=steps,
                 system_instruction=instructions,
                 tools=toolbox.declarations(),
-                generation_config={"thinking_level": "low"},
+                generation_config={"thinking_level": THINKING},
                 store=False,  # Google does not keep the conversation
             )
             # Returned exactly as received: the model needs its own reasoning back.
