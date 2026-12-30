@@ -9,7 +9,7 @@ SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£"}
 MONTHS = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
           "agosto", "septiembre", "octubre", "noviembre", "diciembre")
 
-# The shared categories are stored in English. Names not listed here are the user's own.
+# How a person may name the shared categories, which are stored and shown in English.
 CATEGORIES = {
     "Food": "Comida", "Subscription": "Suscripciones", "Transport": "Transporte", "Housing": "Vivienda",
     "Services": "Servicios", "Health": "Salud", "Education": "Educación", "Technology": "Tecnología",
@@ -37,6 +37,3 @@ def format_day(day: date, today: date) -> str:
     text = f"{day.day} de {MONTHS[day.month - 1]}"
     return text if day.year == today.year else f"{text} de {day.year}"
 
-
-def format_category(name: Optional[str]) -> str:
-    return CATEGORIES.get(name, name) if name else CATEGORIES["Uncategorized"]

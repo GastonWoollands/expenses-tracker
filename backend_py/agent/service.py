@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
+from config.categories import BOT_CATEGORIES
 from config.settings import local_now
 from services.expense_service import ExpenseService
 from utils.gemini import get_gemini_client
@@ -128,8 +129,8 @@ class ExpenseAgent:
         elif lines and not answer:
             lines.append(UNFINISHED)
         if answer and answer.message:
-            lines += [answer.message, *toolbox.options(answer.asks_to_choose)]
-        return "\n".join(lines) or FAILED
+            lines.append("\n".join([answer.message, *toolbox.options(answer.asks_to_choose)]))
+        return "\n\n".join(lines) or FAILED
 
     async def _context(
         self, user_id: str, toolbox: Toolbox, queries: QueryExecutor, changes: List[Dict[str, Any]]
@@ -175,7 +176,7 @@ class ExpenseAgent:
         note = f"\n{VOICE}" if voice else ""
         steps.append(_text("user_input", f"<context>{context}</context>{note}\n<message>{message}</message>"))
         instructions = INSTRUCTIONS.format(
-            today=today.isoformat(), weekday=today.strftime("%A"), categories=", ".join(toolbox.category_names),
+            today=today.isoformat(), weekday=today.strftime("%A"), categories="\n".join(f"- {name} ({what})" for name, what in BOT_CATEGORIES.items()),
             mode="" if can_write else f"{READ_ONLY}\n",
         )
 

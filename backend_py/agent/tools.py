@@ -12,13 +12,15 @@ import asyncio
 import logging
 from collections import defaultdict
 from datetime import date, datetime
+from textwrap import shorten
 from typing import Any, Dict, Iterable, List, Literal, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from config.categories import BOT_CATEGORIES
 from config.settings import DEFAULT_CURRENCY
 from models.expense import Expense, ExpenseCreate, ExpenseUpdate
-from utils.spanish import format_amount, format_category, format_day
+from utils.spanish import CATEGORIES as SPANISH, format_amount, format_day
 
 from .query_spec import QuerySpec, UnsupportedQuestion, build_query
 
@@ -27,6 +29,8 @@ logger = logging.getLogger(__name__)
 MAX_DELETES = 3
 MAX_ROWS_SHOWN = 30
 MAX_ASKED = 10
+NO_CATEGORY = "Uncategorized"
+IN_ENGLISH = {spanish.lower(): name.lower() for name, spanish in SPANISH.items()}
 Amount = Field(gt=0, le=1_000_000, description="In euros")
 Day = Field(None, description="YYYY-MM-DD")
 
@@ -131,10 +135,10 @@ class Toolbox:
         self._user_id = user_id
         self._expenses = expenses
         self._queries = queries
-        # Two stored names can read the same: the shared "Food" and the user's own "Comida".
+        # Two stored names can differ only in case: the shared "Technology" and the user's own "technology".
         self._categories: Dict[str, List[str]] = defaultdict(list)
         for name in categories:
-            self._categories[format_category(name).lower()].append(name)
+            self._categories[name.lower()].append(name)
         self._today = today  # the day the message was written: "ayer" is relative to it
         self._read_on = read_on
         self._tools = {**READ_TOOLS, **WRITE_TOOLS} if can_write else READ_TOOLS
@@ -148,10 +152,6 @@ class Toolbox:
         self.receipts: List[str] = []  # the same, for the user
         self.rejected = False  # a change was asked for and not made
         self.uncertain = False  # a change failed halfway: it may be in the database or not
-
-    @property
-    def category_names(self) -> List[str]:
-        return [format_category(names[-1]) for names in self._categories.values()]
 
     def declarations(self) -> List[Dict[str, Any]]:
         return [
@@ -238,12 +238,14 @@ class Toolbox:
         return [self._refs[ref] for ref in self._doubtful if ref in self._refs]
 
     def _category(self, name: str) -> str:
-        return self._stored_categories(name)[-1]
+        names = self._stored_categories(name)
+        return next((stored for stored in names if stored in BOT_CATEGORIES), names[-1])
 
     def _stored_categories(self, name: str) -> List[str]:
-        found = self._categories.get(name.strip().lower())
+        name = name.strip().lower()
+        found = self._categories.get(name) or self._categories.get(IN_ENGLISH.get(name, ""))
         if not found:
-            raise ToolError(f"There is no category {name}. The categories are: {', '.join(self.category_names)}")
+            raise ToolError(f"There is no category {name}. The categories are: {', '.join(BOT_CATEGORIES)}")
         return found
 
     def _day(self, day: date) -> Dict[str, str]:
@@ -251,12 +253,12 @@ class Toolbox:
 
     def _line(self, amount: str, category: Optional[str], description: Optional[str], day: date) -> str:
         text = (description or "").strip()
-        return f"{amount} en {format_category(category)}. {text[:1].upper()}{text[1:]}, {format_day(day, self._read_on)}"
+        return f"{amount} en {category or NO_CATEGORY}. {text[:1].upper()}{text[1:]}, {format_day(day, self._read_on)}"
 
     def _view(self, expense_id: Any, amount: str, category: Optional[str], description: Optional[str], day: date) -> Dict[str, Any]:
         ref = self.ref_for(expense_id)
         self._lines[ref] = self._line(amount, category, description, day)
-        return {"ref": ref, "amount": amount, "category": format_category(category), "description": description, **self._day(day)}
+        return {"ref": ref, "amount": amount, "category": category or NO_CATEGORY, "description": description, **self._day(day)}
 
     def view(self, expense: Expense) -> Dict[str, Any]:
         return self._view(expense.id, format_amount(expense.amount, expense.currency), expense.category,
@@ -271,9 +273,12 @@ class Toolbox:
         lines = [f"- {self._lines[ref]}" for ref in dict.fromkeys(refs) if ref in self._lines]
         return lines if len(lines) > 1 else []
 
-    def _done(self, action: str, verb: str, expense: Expense, before: Optional[Expense] = None) -> Dict[str, Any]:
+    def _done(self, action: str, title: str, expense: Expense, before: Optional[Expense] = None) -> Dict[str, Any]:
         amount = format_amount(expense.amount, expense.currency)
-        self.receipts.append(f"{verb}: {self._line(amount, expense.category, expense.description, expense.date.date())}.")
+        self.receipts.append(
+            f"{title}\n- Category: {expense.category}\n- Amount: {expense.amount:.2f}\n"
+            f"- Date: {expense.date.date()}\n- Description: {shorten(expense.description, 120, placeholder='…')}"
+        )
         change: Dict[str, Any] = {"action": action, "expense": self.view(expense)}
         if before:
             change["before"] = self.view(before)
@@ -295,7 +300,7 @@ class Toolbox:
             ),
             self._user_id,
         )
-        return self._done("recorded", "Apuntado", expense)
+        return self._done("recorded", "Expense saved!", expense)
 
     async def _update_expense(self, args: UpdateExpense) -> Dict[str, Any]:
         if not args.model_dump(exclude_none=True, exclude={"ref", "also_fits"}):
@@ -312,7 +317,7 @@ class Toolbox:
         )
         if not updated:
             raise ToolError(f"The expense {args.ref} no longer exists")
-        return self._done("updated", "Corregido", updated, before)
+        return self._done("updated", "Expense updated!", updated, before)
 
     async def _delete_expense(self, args: DeleteExpense) -> Dict[str, Any]:
         if self._deletes >= MAX_DELETES:
@@ -322,7 +327,7 @@ class Toolbox:
         if not expense or not await self._expenses.delete_expense(expense_id, self._user_id):
             raise ToolError(f"The expense {args.ref} no longer exists")
         self._deletes += 1
-        return self._done("deleted", "Borrado", expense)
+        return self._done("deleted", "Expense deleted!", expense)
 
     async def _restore_expense(self, args: RestoreExpense) -> Dict[str, Any]:
         expense_id = self._id(args.ref)
@@ -331,7 +336,7 @@ class Toolbox:
         expense = await self._expenses.restore_expense(expense_id, self._user_id)
         if not expense:
             raise ToolError(f"The expense {args.ref} cannot be restored")
-        return self._done("restored", "Recuperado", expense)
+        return self._done("restored", "Expense restored!", expense)
 
     async def _find_expenses(self, args: FindExpenses) -> Dict[str, Any]:
         rows = await self._query(QuerySpec(operation="list", **self._filters(args)))
@@ -353,7 +358,7 @@ class Toolbox:
         out = {}
         for key, value in row.items():
             if key == "category":
-                out[key] = format_category(value)
+                out[key] = value or NO_CATEGORY
             elif key in ("total", "average", "budget", "spent", "monthly_income"):
                 out[key] = None if value is None else format_amount(value, row.get("currency"))
             elif key == "month":
