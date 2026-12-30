@@ -14,6 +14,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from utils.gemini import get_gemini_client
+from utils.spanish import format_category
 
 from .config import CORRECTION_PROMPT, LLM_MODEL
 from .intent_detector import IntentDetector
@@ -28,6 +29,10 @@ MAYBE_CORRECTION = re.compile(
     r"en realidad|perd[oó]n|me equivoqu[eé]|quise decir|mejor|p[oó]n(?:lo|le)|era|eran|fue|fueron|es|son)\b",
     re.IGNORECASE,
 )
+# Wording that also starts an ordinary expense: "fueron 5 de bus".
+MAYBE_NEW = re.compile(r"\s*(?:era|eran|fue|fueron|es|son|mejor)\b", re.IGNORECASE)
+ANY_DELETE_WORD = re.compile(rf"\b{DELETE_WORDS}\b", re.IGNORECASE)
+SEVERAL = re.compile(r"\b(?:tod[oa]s?|los|las)\b", re.IGNORECASE)
 _intents = IntentDetector()
 
 
@@ -48,13 +53,15 @@ def may_be_correction(text: str) -> bool:
 
 
 async def read_correction(text: str, expense: Optional[dict], categories: List[str], today: date) -> Correction:
+    # In Spanish, the names the user sees.
+    shown = expense and {**expense, "category": format_category(expense["category"])}
     response = await get_gemini_client().aio.models.generate_content(
         model=LLM_MODEL,
-        contents=json.dumps({"last_expense": expense, "message": text}, ensure_ascii=False),
+        contents=json.dumps({"last_expense": shown, "message": text}, ensure_ascii=False),
         config=types.GenerateContentConfig(
             system_instruction=CORRECTION_PROMPT.format(
                 today=today.isoformat(), weekday=today.strftime("%A"),
-                categories=json.dumps(categories, ensure_ascii=False),
+                categories=json.dumps([format_category(name) for name in categories], ensure_ascii=False),
             ),
             response_mime_type="application/json",
             response_json_schema=Correction.model_json_schema(),
@@ -62,8 +69,16 @@ async def read_correction(text: str, expense: Optional[dict], categories: List[s
         ),
     )
     correction = Correction.model_validate_json(response.text or "")
+    # The model can misread a message. These limits keep a mistake from losing an expense.
+    if correction.action == "delete":
+        if not ANY_DELETE_WORD.search(text):
+            return Correction(action="unclear")
+        if SEVERAL.search(text):
+            return Correction(action="another_expense")
     if correction.action == "update":
-        names = {name.lower(): name for name in categories}
+        if MAYBE_NEW.match(text) and correction.amount is not None and correction.description:
+            return Correction(action="new_expense")
+        names = {format_category(name).lower(): name for name in categories}
         category = correction.category and names.get(correction.category.lower())
         bad_category = correction.category and not category
         bad_amount = correction.amount is not None and correction.amount <= 0

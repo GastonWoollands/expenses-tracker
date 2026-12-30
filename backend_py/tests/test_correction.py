@@ -32,21 +32,34 @@ def test_only_correction_wording_is_sent_to_the_model(text, expected):
     assert may_be_correction(text) is expected
 
 
-def read(monkeypatch, **answer):
+def read(monkeypatch, text="no, x", **answer):
     async def generate_content(**kwargs):
         return SimpleNamespace(text=Correction(**answer).model_dump_json())
 
     client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
     monkeypatch.setattr(correction, "get_gemini_client", lambda: client)
-    return asyncio.run(correction.read_correction("x", {}, ["Food", "Health"], date(2026, 12, 30)))
+    return asyncio.run(correction.read_correction(text, None, ["Food", "Health"], date(2026, 12, 30)))
 
 
 def test_the_form_is_checked_before_applying_it(monkeypatch):
-    assert read(monkeypatch, action="update", category="health").category == "Health"
+    assert read(monkeypatch, action="update", category="salud").category == "Health"
     assert read(monkeypatch, action="update", amount=12).amount == 12
     assert read(monkeypatch, action="update").action == "unclear"
     assert read(monkeypatch, action="update", amount=0).action == "unclear"
     assert read(monkeypatch, action="update", amount=12, category="Invented").action == "unclear"
+
+
+@pytest.mark.parametrize("text, answer, action", [
+    ("fueron 5 de bus", {"action": "update", "amount": 5, "description": "bus"}, "new_expense"),
+    ("no, 12 en taxi", {"action": "update", "amount": 12, "description": "taxi"}, "update"),
+    ("fueron 5", {"action": "update", "amount": 5}, "update"),
+    ("no", {"action": "delete"}, "unclear"),
+    ("borra todo", {"action": "delete"}, "another_expense"),
+    ("no, bórralo por favor", {"action": "delete"}, "delete"),
+])
+def test_a_misreading_of_the_model_never_loses_an_expense(monkeypatch, text, answer, action):
+    """These are mistakes that Gemini really made."""
+    assert read(monkeypatch, text=text, **answer).action == action
 
 
 @pytest.fixture

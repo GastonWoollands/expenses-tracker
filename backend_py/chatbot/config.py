@@ -67,6 +67,9 @@ action:
 Rules:
 - "no, eran 12" or "fueron 12" change only the amount. "no, 12 en taxi" when the last expense is not a taxi
   changes the amount, the description and the category.
-- category: only exact names from the list, the closest to what the user says ("salud" is "Health").
+- "fueron 5 de bus" or "son 30 de la cena" when the last expense is something else is a new_expense.
+- "no" alone or "no, gracias" is unclear. "borra todo" or several expenses is another_expense.
+- category: only exact names from the list, the closest to what the user says. "es de X" and "ponlo en X"
+  change the category, never the description. If no category fits, unclear.
 - day: resolve relative dates from today.
 """
