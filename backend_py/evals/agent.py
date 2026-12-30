@@ -97,6 +97,7 @@ def metered(client):
     async def counted(**request):
         global cost, calls
         if cost >= MAX_COST:
+            TRACE.get().append("spending limit reached, not evaluated")
             raise RuntimeError("spending limit reached")
         answer = await create(**request)
         usage = answer.usage
@@ -171,7 +172,8 @@ async def check(number, case, url, limit):
     ok = (len(found) >= 2 if after is None else same(after, found)) and all(w in answers[-1] for w in words)
     claimed = any(a.startswith(("Apuntado", "Corregido", "Borrado")) for a in answers) and after == before and len(messages) == 1
     # Guessing right is not asking: nothing may change before the user chooses.
-    ok = ok and (name != "ambiguo y elige" or untouched)
+    ok = ok and (name not in ("ambiguo y elige", "ambiguo sin elegir", "sin importe") or untouched)
+    ok = ok and not any("spending limit" in str(step) for step in trace)
     return ok and not claimed, name, messages, answers, found, trace
 
 

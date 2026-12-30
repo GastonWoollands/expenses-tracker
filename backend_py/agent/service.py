@@ -43,7 +43,7 @@ class Answer(BaseModel):
     announces_change: bool = Field(
         description="True if the message says that an expense has been written down, changed, deleted or restored now"
     )
-    asks_to_choose: List[str] = Field(description="Refs of the expenses the message asks the user to choose from, or empty")
+    asks_to_choose: List[str] = Field(description="Refs of the expenses the message asks the user to choose from, or empty. The app lists them below the message")
 
 
 ANSWER_FORMAT = {"type": "text", "mime_type": "application/json", "schema": Answer.model_json_schema()}
@@ -96,7 +96,7 @@ class ExpenseAgent:
                 memory = await Memory(neon).load(user_id, now)
                 toolbox = Toolbox(
                     user_id, expenses, queries, await queries.category_names(user_id), today, now.date(), can_write,
-                    asked=memory["asked"],
+                    asked=memory["asked"], said=[*(turn["user"] for turn in memory["turns"]), message],
                 )
                 context = await self._context(user_id, toolbox, queries, memory["changes"])
                 answer = await self._run(toolbox, memory["turns"], context, message, voice, today, can_write)
@@ -108,7 +108,7 @@ class ExpenseAgent:
             at = now.isoformat()
             memory["turns"].append({
                 "at": at, "day": today.isoformat(), "user": message, "receipts": toolbox.receipts,
-                "message": answer.message if answer else UNFINISHED if toolbox.receipts else told,
+                "message": "\n".join([answer.message, *toolbox.options(answer.asks_to_choose)]).strip() if answer else UNFINISHED if toolbox.receipts else told,
             })
             memory["changes"].extend({**change, "at": at} for change in toolbox.changes)
             if answer and can_write:  # otherwise the question is still waiting for its answer
@@ -128,7 +128,7 @@ class ExpenseAgent:
         elif lines and not answer:
             lines.append(UNFINISHED)
         if answer and answer.message:
-            lines.append(answer.message)
+            lines += [answer.message, *toolbox.options(answer.asks_to_choose)]
         return "\n".join(lines) or FAILED
 
     async def _context(

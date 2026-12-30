@@ -40,7 +40,8 @@ class Args(BaseModel):
 
 
 class RecordExpense(Args):
-    """Write down a purchase the user has made. Call it once per purchase."""
+    """Write down a purchase the user has made. Call it once per purchase. Not before the user has said the amount."""
+    amount_said: str = Field(description="The amount copied from the user's messages exactly as written there. Empty if they have not said it")
     amount: float = Amount
     category: str = Field(description="The closest name in the list of categories")
     description: str = Field(min_length=1, max_length=200, description="Shop or concept in a few words, without the amount or the date")
@@ -126,7 +127,7 @@ class Toolbox:
     """The tools of one user during one message."""
 
     def __init__(self, user_id: str, expenses: Any, queries: Any, categories: List[str],
-                 today: date, read_on: date, can_write: bool = True, asked: Iterable[str] = ()):
+                 today: date, read_on: date, can_write: bool = True, asked: Iterable[str] = (), said: Iterable[str] = ()):
         self._user_id = user_id
         self._expenses = expenses
         self._queries = queries
@@ -137,7 +138,9 @@ class Toolbox:
         self._today = today  # the day the message was written: "ayer" is relative to it
         self._read_on = read_on
         self._tools = {**READ_TOOLS, **WRITE_TOOLS} if can_write else READ_TOOLS
+        self._said = [text.casefold() for text in said]  # what the user has written in this conversation
         self._refs: Dict[str, str] = {}
+        self._lines: Dict[str, str] = {}  # how each one is shown when the user has to choose
         self._deletes = 0
         self._doubtful: Set[str] = set()
         self._asked = list(asked)[:MAX_ASKED]
@@ -213,8 +216,9 @@ class Toolbox:
             self._doubtful |= doubtful | {args.ref}
         if expense_id in self._asked:
             if doubtful:
-                raise ToolError("Nothing was changed. You asked the user which of these they meant: if their answer "
-                                "chooses this one, call again with also_fits empty. If not, ask again")
+                raise ToolError("Nothing was changed. You asked the user which of these they meant. If their answer says "
+                                "something true of this one and not of the others, such as its amount, day or position, "
+                                "call again with also_fits empty. Agreeing or repeating the request chooses none: ask again")
             self._doubtful.clear()  # the user has chosen
         elif args.ref in self._doubtful:  # until the user answers, in another message
             raise ToolError("Nothing was changed: several expenses fit. Show them to the user and ask which one")
@@ -245,25 +249,31 @@ class Toolbox:
     def _day(self, day: date) -> Dict[str, str]:
         return {"day": day.isoformat(), "day_in_words": format_day(day, self._today)}
 
+    def _line(self, amount: str, category: Optional[str], description: Optional[str], day: date) -> str:
+        text = (description or "").strip()
+        return f"{amount} en {format_category(category)}. {text[:1].upper()}{text[1:]}, {format_day(day, self._read_on)}"
+
+    def _view(self, expense_id: Any, amount: str, category: Optional[str], description: Optional[str], day: date) -> Dict[str, Any]:
+        ref = self.ref_for(expense_id)
+        self._lines[ref] = self._line(amount, category, description, day)
+        return {"ref": ref, "amount": amount, "category": format_category(category), "description": description, **self._day(day)}
+
     def view(self, expense: Expense) -> Dict[str, Any]:
-        return {
-            "ref": self.ref_for(expense.id), "amount": format_amount(expense.amount, expense.currency),
-            "category": format_category(expense.category), "description": expense.description,
-            **self._day(expense.date.date()),
-        }
+        return self._view(expense.id, format_amount(expense.amount, expense.currency), expense.category,
+                          expense.description, expense.date.date())
 
     def view_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
-        return {
-            "ref": self.ref_for(row["id"]), "amount": format_amount(row["amount"], row["currency"]),
-            "category": format_category(row["category"]), "description": row["description"],
-            **self._day(row["occurred_at"].date()),
-        }
+        return self._view(row["id"], format_amount(row["amount"], row["currency"]), row["category"],
+                          row["description"], row["occurred_at"].date())
+
+    def options(self, refs: Iterable[str]) -> List[str]:
+        """The expenses the user has to choose from, one per line."""
+        lines = [f"- {self._lines[ref]}" for ref in dict.fromkeys(refs) if ref in self._lines]
+        return lines if len(lines) > 1 else []
 
     def _done(self, action: str, verb: str, expense: Expense, before: Optional[Expense] = None) -> Dict[str, Any]:
         amount = format_amount(expense.amount, expense.currency)
-        text = (expense.description or "").strip()
-        day = format_day(expense.date.date(), self._read_on)
-        self.receipts.append(f"{verb}: {amount} en {format_category(expense.category)}. {text[:1].upper()}{text[1:]}, {day}.")
+        self.receipts.append(f"{verb}: {self._line(amount, expense.category, expense.description, expense.date.date())}.")
         change: Dict[str, Any] = {"action": action, "expense": self.view(expense)}
         if before:
             change["before"] = self.view(before)
@@ -274,6 +284,10 @@ class Toolbox:
 
     async def _record_expense(self, args: RecordExpense) -> Dict[str, Any]:
         day = args.day or self._today
+        quote = args.amount_said.casefold()
+        if not quote or not any(quote in text for text in self._said):
+            raise ToolError("Nothing was written down: amount_said is not in the user's messages. "
+                            "Copy it exactly, or if they have not said how much it was, ask")
         expense = await self._expenses.create_expense(
             ExpenseCreate(
                 amount=args.amount, category=self._category(args.category), description=args.description,

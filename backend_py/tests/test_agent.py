@@ -81,7 +81,7 @@ async def rows(db, user="u"):
 def test_records_corrects_undoes_and_deletes(model):
     async def scenario(db):
         guita = await prepared(db)
-        model.script = [calls(("record_expense", {"amount": 8.4, "category": "Salud", "description": "farmacia"})),
+        model.script = [calls(("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "Salud", "description": "farmacia"})),
                         says()]
         assert await guita.reply("u", "8,40 farmacia", date(2026, 12, 29)) == "Apuntado: 8,40 € en Salud. Farmacia, ayer."
         assert await rows(db) == [(8.4, "Health", "farmacia", date(2026, 12, 29))]
@@ -133,11 +133,13 @@ def test_the_expenses_of_someone_else_are_out_of_reach(model):
     {"amount": 0, "category": "Salud", "description": "x"}, {"amount": -5, "category": "Salud", "description": "x"},
     {"amount": 5, "category": "Inventada", "description": "x"}, {"category": "Salud", "description": "x"},
     {"amount": 5, "category": "Salud", "description": "x", "user_id": "v"},
+    {"amount": 1, "category": "Salud", "description": "x", "amount_said": ""},
+    {"amount": 1, "category": "Salud", "description": "x", "amount_said": "1,00"},  # Gemini made up 1 € for "compré pan"
 ])
 def test_wrong_arguments_go_back_to_the_model_and_nothing_is_saved(model, arguments):
     async def scenario(db):
         guita = await prepared(db)
-        model.script = [calls(("record_expense", arguments)), says("¿Cuánto fue?")]
+        model.script = [calls(("record_expense", {"amount_said": "farmacia", **arguments})), says("¿Cuánto fue?")]
         assert await guita.reply("u", "farmacia") == "¿Cuánto fue?"
         result = model.requests[-1]["input"][-1]
         assert result["is_error"] and result["call_id"] == "c0" and await rows(db) == []
@@ -148,8 +150,8 @@ def test_wrong_arguments_go_back_to_the_model_and_nothing_is_saved(model, argume
 def test_every_call_is_answered_and_the_reasoning_returned(model):
     async def scenario(db):
         guita = await prepared(db)
-        model.script = [calls(("record_expense", {"amount": 5, "category": "Comida", "description": "pan"}),
-                              ("record_expense", {"amount": 3, "category": "Comida", "description": "café"})),
+        model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"}),
+                              ("record_expense", {"amount_said": "3", "amount": 3, "category": "Comida", "description": "café"})),
                         says()]
         await guita.reply("u", "5 pan y 3 café")
         sent = model.requests[-1]
@@ -161,7 +163,7 @@ def test_every_call_is_answered_and_the_reasoning_returned(model):
 
 
 RECEIPT = "Apuntado: 8,40 € en Salud. Farmacia, hoy."
-RECORD = ("record_expense", {"amount": 8.4, "category": "Salud", "description": "farmacia"})
+RECORD = ("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "Salud", "description": "farmacia"})
 
 
 @pytest.mark.parametrize("ending, told", [
@@ -191,7 +193,7 @@ def test_what_was_not_done_is_said(model):
         told = (await guita.reply("u", "borra los cinco")).split("\n")
         assert [t[:7] for t in told] == ["Borrado"] * 3 + ["Solo pu"]
         # It is also asked to explain when it says nothing.
-        model.script = [calls(RECORD, ("record_expense", {"amount": 5, "category": "Nada", "description": "x"})), says(), says("¿En qué categoría?")]
+        model.script = [calls(RECORD, ("record_expense", {"amount_said": "5", "amount": 5, "category": "Nada", "description": "x"})), says(), says("¿En qué categoría?")]
         assert await guita.reply("u", "8,40 farmacia y 5 x") == f"{RECEIPT}\n¿En qué categoría?"
 
     run(scenario)
@@ -310,7 +312,7 @@ def test_when_several_expenses_fit_it_has_to_ask(model):
         # An answer that chooses none changes nothing. One that does, is not asked again.
         doubts, chosen = [calls(("delete_expense", {"ref": "g1", "also_fits": other})) for other in (["g2"], [])]
         model.script = [doubts, says("¿Cuál?", asks=["g1", "g2"])]
-        assert await guita.reply("u", "sí, el taxi") == "¿Cuál?" and len(await rows(db)) == 2
+        assert (await guita.reply("u", "sí, el taxi")).startswith("¿Cuál?\n- 12,00 €") and len(await rows(db)) == 2
         model.script = [doubts, chosen, says()]
         assert await guita.reply("u", "el de 12") == "Borrado: 12,00 € en Vivienda. Taxi, 5 de diciembre."
         assert [r[0] for r in await rows(db)] == [20]
@@ -325,7 +327,8 @@ def test_a_question_asked_without_trying_is_remembered_too(model):
         for amount in (20, 12):
             await spend(db, date(2026, 12, 5), amount, "taxi", False)
         model.script = [says("¿Cuál?", asks=["g1", "g2", "g99"])]
-        await guita.reply("u", "borra el taxi")
+        assert await guita.reply("u", "borra el taxi") == (
+            "¿Cuál?\n- 12,00 € en Vivienda. Taxi, 5 de diciembre\n- 20,00 € en Vivienda. Taxi, 5 de diciembre")
         model.script = [says("ok")]
         await guita.reply("u", "el de 12")
         context = json.loads(model.requests[-1]["input"][-1]["content"][0]["text"].split("<context>")[1].split("</context>")[0])
@@ -353,7 +356,7 @@ def test_a_change_that_did_not_happen_is_never_announced(model):
 def test_the_web_chat_only_reads(model):
     async def scenario(db):
         guita = await prepared(db)
-        model.script = [calls(("record_expense", {"amount": 5, "category": "Comida", "description": "pan"})), says("Aquí no puedo.")]
+        model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"})), says("Aquí no puedo.")]
         await guita.reply("u", "5 pan", can_write=False)
         assert {t["name"] for t in model.requests[0]["tools"]} == {"find_expenses", "spending_report"}
         assert await rows(db) == []
@@ -364,7 +367,7 @@ def test_the_web_chat_only_reads(model):
 def test_messages_of_one_person_wait_their_turn(model):
     async def scenario(db):
         guita = await prepared(db)
-        model.script = [calls(("record_expense", {"amount": 5, "category": "Comida", "description": "pan"})), says(),
+        model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"})), says(),
                         calls(("update_expense", {"also_fits": [], "ref": "g1", "amount": 6})), says()]
         assert await asyncio.gather(guita.reply("u", "5 pan"), guita.reply("u", "no, 6")) == [
             "Apuntado: 5,00 € en Comida. Pan, hoy.", "Corregido: 6,00 € en Comida. Pan, hoy."]
