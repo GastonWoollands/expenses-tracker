@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from config.categories import CATEGORIES
+from config.categories import BOT_CATEGORIES, CATEGORIES
 from config.settings import local_date_from_epoch
 from services import whatsapp_service as module
 from services.whatsapp_client import WhatsAppApiError, WhatsAppClient
@@ -79,8 +79,9 @@ def test_client_exposes_meta_error():
 
 
 # Everyday Spanish that the old keyword filter rejected because it contains "do ".
-def test_every_shared_category_has_a_spanish_name():
-    assert {c.name for c in CATEGORIES.values()} <= set(spanish.CATEGORIES)
+def test_every_shared_category_can_be_named_in_spanish():
+    names = {c.name for c in CATEGORIES.values()}
+    assert names <= set(spanish.CATEGORIES) and set(BOT_CATEGORIES) <= names
 
 
 def voice_note(service, monkeypatch, transcribe):

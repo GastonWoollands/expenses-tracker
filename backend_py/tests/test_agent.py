@@ -26,6 +26,10 @@ class Step(SimpleNamespace):
         return dict(vars(self))
 
 
+def receipt(title, category, amount, day, description):
+    return f"Expense {title}!\n- Category: {category}\n- Amount: {amount}\n- Date: {day}\n- Description: {description}"
+
+
 def says(text="", announces_change=False, asks=()):
     answer = json.dumps({"message": text, "announces_change": announces_change, "asks_to_choose": list(asks)})
     return SimpleNamespace(steps=[Step(type="model_output", text=answer)], output_text=answer)
@@ -83,7 +87,7 @@ def test_records_corrects_undoes_and_deletes(model):
         guita = await prepared(db)
         model.script = [calls(("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "Salud", "description": "farmacia"})),
                         says()]
-        assert await guita.reply("u", "8,40 farmacia", date(2026, 12, 29)) == "Apuntado: 8,40 € en Salud. Farmacia, ayer."
+        assert await guita.reply("u", "8,40 farmacia", date(2026, 12, 29)) == receipt("saved", "Health", "8.40", "2026-12-29", "farmacia")
         assert await rows(db) == [(8.4, "Health", "farmacia", date(2026, 12, 29))]
 
         # The next message finds the expense in its context, without looking for it.
@@ -97,7 +101,7 @@ def test_records_corrects_undoes_and_deletes(model):
         change = json.loads(context.split("<context>")[1].split("</context>")[0])["changes_in_this_conversation_oldest_first"][-1]
         assert (change["action"], change["before"]["ref"], change["before"]["amount"]) == ("updated", "g1", "8,40 €")
         first = model.requests[-1]["input"][0]["content"][0]["text"]
-        assert "<written_on>2026-12-29<" in first and "8,40 farmacia" in first and "Apuntado: 8,40 €" in first
+        assert "<written_on>2026-12-29<" in first and "8,40 farmacia" in first and "Expense saved!" in first
 
         model.script = [calls(("delete_expense", {"also_fits": [], "ref": "g1"})), says()]
         await guita.reply("u", "borra")
@@ -162,14 +166,14 @@ def test_every_call_is_answered_and_the_reasoning_returned(model):
     run(scenario)
 
 
-RECEIPT = "Apuntado: 8,40 € en Salud. Farmacia, hoy."
+RECEIPT = receipt("saved", "Health", "8.40", "2026-12-30", "farmacia")
 RECORD = ("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "Salud", "description": "farmacia"})
 
 
 @pytest.mark.parametrize("ending, told", [
-    ([RuntimeError("Gemini is down")], f"{RECEIPT}\n{module.UNFINISHED}"),
+    ([RuntimeError("Gemini is down")], f"{RECEIPT}\n\n{module.UNFINISHED}"),
     ([says()], RECEIPT),
-    ([says("Llevas 8,40 € este mes.")], f"{RECEIPT}\nLlevas 8,40 € este mes."),
+    ([says("Llevas 8,40 € este mes.")], f"{RECEIPT}\n\nLlevas 8,40 € este mes."),
     ([says("Apuntado: 80,00 € en Salud.", True), says()], RECEIPT),
     ([says("Apuntado: 80,00 € en Salud.", True)] * 2, RECEIPT),
 ])
@@ -190,11 +194,11 @@ def test_what_was_not_done_is_said(model):
             await spend(db, date(2026, 12, 5), i + 1, f"n{i}", False)
         delete = calls(*[("delete_expense", {"also_fits": [], "ref": f"g{i}"}) for i in range(1, 6)])
         model.script = [delete, says("Borrados los cinco.", True), says("Solo puedo borrar tres por mensaje.")]
-        told = (await guita.reply("u", "borra los cinco")).split("\n")
-        assert [t[:7] for t in told] == ["Borrado"] * 3 + ["Solo pu"]
+        told = (await guita.reply("u", "borra los cinco")).split("\n\n")
+        assert [t[:7] for t in told] == ["Expense"] * 3 + ["Solo pu"]
         # It is also asked to explain when it says nothing.
         model.script = [calls(RECORD, ("record_expense", {"amount_said": "5", "amount": 5, "category": "Nada", "description": "x"})), says(), says("¿En qué categoría?")]
-        assert await guita.reply("u", "8,40 farmacia y 5 x") == f"{RECEIPT}\n¿En qué categoría?"
+        assert await guita.reply("u", "8,40 farmacia y 5 x") == f"{RECEIPT}\n\n¿En qué categoría?"
 
     run(scenario)
 
@@ -217,7 +221,7 @@ def test_a_change_that_ran_out_of_time_is_finished_and_told(model, monkeypatch):
         monkeypatch.setattr(module.asyncio, "timeout", lambda seconds: limits.append(timeout(seconds)) or limits[-1])
         monkeypatch.setattr(module.ExpenseService, "create_expense", slow)
         model.script = [calls(RECORD)]
-        assert await guita.reply("u", "8,40 farmacia") == f"{RECEIPT}\n{module.UNFINISHED}"
+        assert await guita.reply("u", "8,40 farmacia") == f"{RECEIPT}\n\n{module.UNFINISHED}"
         monkeypatch.setattr(module.ExpenseService, "create_expense", broken)
         model.script = [calls(RECORD)]
         assert await guita.reply("u", "8,40 farmacia") == module.UNCERTAIN
@@ -252,17 +256,17 @@ def test_the_conversation_is_forgotten_after_a_day(model, monkeypatch):
 def test_expenses_without_category_and_repeated_names(model):
     async def scenario(db):
         guita = await prepared(db)
-        own = await db.fetchval("INSERT INTO categories (user_id, name, type) VALUES ('u', 'Comida', 'expense') RETURNING id")
-        food = await db.fetchval("SELECT id FROM categories WHERE name = 'Food'")
+        own = await db.fetchval("INSERT INTO categories (user_id, name, type) VALUES ('u', 'transport', 'expense') RETURNING id")
+        food = await db.fetchval("INSERT INTO categories (user_id, name, type) VALUES (NULL, 'Transport', 'expense') RETURNING id")
         ids = [await spend(db, date(2026, 12, 5), amount, "x", False) for amount in (5, 7, 9)]
         for expense_id, category in zip(ids, (own, food, None)):
             await db.execute("UPDATE transactions SET category_id = $1 WHERE id = $2", category, expense_id)
         await db.execute("UPDATE transactions SET description = NULL WHERE id = $1", ids[2])
-        model.script = [calls(("spending_report", {"operation": "total", "categories": ["Comida"]})), says("12")]
+        model.script = [calls(("spending_report", {"operation": "total", "categories": ["Transporte"]})), says("12")]
         await guita.reply("u", "comida")
         assert results(model.requests[-1]) == [{"rows": [{"total": "12,00 €"}]}]
         model.script = [calls(("restore_expense", {"ref": "g1"}), ("delete_expense", {"ref": "g1", "also_fits": []})), says("ya", False)]
-        assert (await guita.reply("u", "bórralo")).startswith("Borrado: 9,00 € en Sin categoría. Sin descripción")
+        assert (await guita.reply("u", "bórralo")).startswith(receipt("deleted", "Uncategorized", "9.00", "2026-12-05", "Sin descripción"))
         assert "error" in results(model.requests[-1])[0]  # it was not deleted, so there was nothing to restore
 
     run(scenario)
@@ -314,7 +318,7 @@ def test_when_several_expenses_fit_it_has_to_ask(model):
         model.script = [doubts, says("¿Cuál?", asks=["g1", "g2"])]
         assert (await guita.reply("u", "sí, el taxi")).startswith("¿Cuál?\n- 12,00 €") and len(await rows(db)) == 2
         model.script = [doubts, chosen, says()]
-        assert await guita.reply("u", "el de 12") == "Borrado: 12,00 € en Vivienda. Taxi, 5 de diciembre."
+        assert await guita.reply("u", "el de 12") == receipt("deleted", "Housing", "12.00", "2026-12-05", "taxi")
         assert [r[0] for r in await rows(db)] == [20]
 
     run(scenario)
@@ -328,7 +332,7 @@ def test_a_question_asked_without_trying_is_remembered_too(model):
             await spend(db, date(2026, 12, 5), amount, "taxi", False)
         model.script = [says("¿Cuál?", asks=["g1", "g2", "g99"])]
         assert await guita.reply("u", "borra el taxi") == (
-            "¿Cuál?\n- 12,00 € en Vivienda. Taxi, 5 de diciembre\n- 20,00 € en Vivienda. Taxi, 5 de diciembre")
+            "¿Cuál?\n- 12,00 € en Housing. Taxi, 5 de diciembre\n- 20,00 € en Housing. Taxi, 5 de diciembre")
         model.script = [says("ok")]
         await guita.reply("u", "el de 12")
         context = json.loads(model.requests[-1]["input"][-1]["content"][0]["text"].split("<context>")[1].split("</context>")[0])
@@ -346,9 +350,21 @@ def test_a_change_that_did_not_happen_is_never_announced(model):
         model.script = [claim, claim]
         assert await guita.reply("u", "bórralo") == module.FAILED
         model.script = [claim, calls(("delete_expense", {"ref": "g1", "also_fits": []})), says()]
-        assert (await guita.reply("u", "bórralo")).startswith("Borrado: 12,00 €") and await rows(db) == []
+        assert (await guita.reply("u", "bórralo")).startswith("Expense deleted!") and await rows(db) == []
         model.script = [says("No he borrado nada.")]
         assert await guita.reply("u", "no") == "No he borrado nada."
+
+    run(scenario)
+
+
+def test_expenses_go_to_the_shared_category_and_the_model_knows_what_belongs_in_each(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        await db.execute("INSERT INTO categories (user_id, name, type) VALUES ('u', 'health', 'expense')")
+        model.script = [calls(RECORD), says()]
+        await guita.reply("u", "8,40 farmacia")
+        assert (await rows(db))[0][1] == "Health"
+        assert "- Food (groceries, supermarket, etc.)" in model.requests[0]["system_instruction"]
 
     run(scenario)
 
@@ -370,7 +386,7 @@ def test_messages_of_one_person_wait_their_turn(model):
         model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"})), says(),
                         calls(("update_expense", {"also_fits": [], "ref": "g1", "amount": 6})), says()]
         assert await asyncio.gather(guita.reply("u", "5 pan"), guita.reply("u", "no, 6")) == [
-            "Apuntado: 5,00 € en Comida. Pan, hoy.", "Corregido: 6,00 € en Comida. Pan, hoy."]
+            receipt("saved", "Food", "5.00", TODAY, "pan"), receipt("updated", "Food", "6.00", TODAY, "pan")]
         assert (await rows(db))[0][0] == 6
 
     run(scenario)
@@ -386,7 +402,7 @@ def test_reports_read_the_database(model):
         await guita.reply("u", "informe")
         total, count, average, categories, months, _, _, found = results(model.requests[-1])
         assert total == {"rows": [{"total": "1.234,50 €"}]} and count == {"rows": [{"count": 1}]}
-        assert categories["rows"][0]["category"] == "Vivienda" and months["rows"][0]["month"] == "2026-12"
+        assert categories["rows"][0]["category"] == "Housing" and months["rows"][0]["month"] == "2026-12"
         assert (found["expenses"][0]["ref"], found["expenses"][0]["day_in_words"]) == ("g1", "5 de diciembre")
 
     run(scenario)

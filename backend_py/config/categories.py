@@ -63,6 +63,24 @@ CATEGORIES: Dict[str, CategoryInfo] = {
     "memberships": CategoryInfo("cat_027", "Memberships", "club memberships, professional associations, etc."),
 }
 
+# Where new expenses go, with what belongs in each one. The bot has always classified with these.
+BOT_CATEGORIES: Dict[str, str] = {
+    "Food": "groceries, supermarket, etc.",
+    "Subscription": "Netflix, Cursor, etc.",
+    "Transport": "Uber, train, bus, bike, Bicing, etc.",
+    "Housing": "rent, mortgage, etc.",
+    "Services": "electricity, water, internet, etc.",
+    "Health": "gym, yoga, pharmacy, etc.",
+    "Education": "courses, etc.",
+    "Technology": "expenses in technology, etc.",
+    "Shopping": "Amazon, clothes, accessories, etc.",
+    "Travel": "flights, hotels, etc.",
+    "Bar and restaurant": "bars, restaurants, cafes, etc.",
+    "Hobby": "hobbies, socials, etc.",
+    "Other": "other expenses",
+}
+
+
 def get_category_by_key(key: str) -> CategoryInfo:
     """Get category info by key"""
     return CATEGORIES.get(key, CATEGORIES["other"])

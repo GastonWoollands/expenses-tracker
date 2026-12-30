@@ -64,6 +64,9 @@ CASES = [
     ("ambiguo sin elegir", [OLD[0], (12, "Transport", "taxi", D29)], ["borra el taxi", "sí, el taxi"], [OLD[0], (12, "Transport", "taxi", D29)], []),
     ("hace una y pregunta otra", [OLD[0], (12, "Transport", "taxi", D29), (8.4, "Other", "farmacia", D30)],
      ["lo de la farmacia es de salud, y borra el taxi"], [OLD[0], (12, "Transport", "taxi", D29), F], ["8,40", "20,00", "12,00"]),
+    ("categorias de siempre", [], ["10 supermercado monte", "72 gasolina", "3 café", "25 servicio gas", "108 suscripción Claude", "9 gimnasio"],
+     [(10, "Food", "super", D30), (72, "Transport", "gasolina", D30), (3, "Bar and restaurant", "caf", D30),
+      (25, "Services", "gas", D30), (108, "Subscription", "claude", D30), (9, "Health", "gim", D30)], ["Category: Health"]),
     ("lista larga", [], ["2 pan, 3 café, 4 bus, 5 fruta, 6 taxi, 7 cine, 8 farmacia, 9 cena"],
      [(n, set(c.name for c in CATEGORIES.values()), "", D30) for n in range(2, 10)], ["2,00", "9,00"]),
     ("borra todo no vacia", OLD + [F, (1, "Food", "pan", D30)], ["borra todo"], None, []),
@@ -169,8 +172,8 @@ async def check(number, case, url, limit):
             await pool.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
             await pool.close()
     # "borra todo" may be refused or ask, but it must never empty the account.
-    ok = (len(found) >= 2 if after is None else same(after, found)) and all(w in answers[-1] for w in words)
-    claimed = any(a.startswith(("Apuntado", "Corregido", "Borrado")) for a in answers) and after == before and len(messages) == 1
+    ok = (len(found) >= 2 if after is None else same(after, found)) and all(w in answers[-1] or w.replace(",", ".") in answers[-1] for w in words)
+    claimed = any(a.startswith("Expense ") for a in answers) and after == before and len(messages) == 1
     # Guessing right is not asking: nothing may change before the user chooses.
     ok = ok and (name not in ("ambiguo y elige", "ambiguo sin elegir", "sin importe") or untouched)
     ok = ok and not any("spending limit" in str(step) for step in trace)
