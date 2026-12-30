@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 from pydantic import ValidationError
 
-from chatbot.query_spec import QuerySpec, UnsupportedQuestion, build_query
+from agent.query_spec import QuerySpec, UnsupportedQuestion, build_query
 
 TODAY = date(2026, 12, 28)
 QUERIES = ["total", "count", "average", "list", "by_category", "by_month", "budget_status", "monthly_income"]

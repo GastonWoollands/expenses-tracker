@@ -151,7 +151,7 @@ FIREBASE_CREDENTIALS_PATH=/path/to/firebase-credentials.json
 
 # Optional: AI Classification
 GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL_BOT_EXPENSES=gemini-2.5-flash
+GEMINI_MODEL_AGENT=gemini-3.5-flash-lite
 ```
 
 ## Quick Start

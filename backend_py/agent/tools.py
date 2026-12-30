@@ -1,0 +1,270 @@
+"""
+What the agent can do. The model chooses the tools; the limits live here, not in its prompt:
+
+- The user is fixed when the toolbox is created and is never an argument.
+- Expenses are named by short references ("g1") that exist only for rows of this user
+  shown in this conversation, so the model cannot reach any other row.
+- Every argument is validated. What is wrong goes back to the model, which can correct it.
+- Deleting can be undone, and a single message can delete only a few expenses.
+"""
+
+import logging
+from datetime import date, datetime
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from config.settings import DEFAULT_CURRENCY
+from models.expense import Expense, ExpenseCreate, ExpenseUpdate
+from utils.spanish import format_amount, format_category, format_day
+
+from .query_spec import QuerySpec, UnsupportedQuestion, build_query
+
+logger = logging.getLogger(__name__)
+
+MAX_DELETES = 3
+MAX_ROWS_SHOWN = 30
+Amount = Field(gt=0, le=1_000_000, description="In euros")
+Day = Field(None, description="YYYY-MM-DD")
+
+
+class ToolError(ValueError):
+    """The model gets this message and can try again or ask the user."""
+
+
+class Args(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class RecordExpense(Args):
+    """Write down a purchase the user has made. Call it once per purchase."""
+    amount: float = Amount
+    category: str = Field(description="The closest name in the list of categories")
+    description: str = Field(min_length=1, max_length=200, description="Shop or concept in a few words, without the amount or the date")
+    day: Optional[date] = Field(None, description="YYYY-MM-DD. Leave out if the user mentions no day")
+
+
+class Filters(Args):
+    date_from: Optional[date] = Field(None, description="First day included, YYYY-MM-DD")
+    date_to: Optional[date] = Field(None, description="Last day included, YYYY-MM-DD")
+    categories: List[str] = Field(default_factory=list, description="Only when the user means a category of the list")
+    text: Optional[str] = Field(None, description="Singular stem of a shop or concept to look for in the description")
+    over_amount: Optional[float] = Field(None, description="Strictly more than")
+    under_amount: Optional[float] = Field(None, description="Strictly less than")
+    min_amount: Optional[float] = Field(None, description="At least")
+    max_amount: Optional[float] = Field(None, description="At most")
+
+
+class FindExpenses(Filters):
+    """Look up individual expenses, to answer about them or to get the ref needed to change one."""
+    order_by: Literal["date", "amount"] = "date"
+    direction: Literal["desc", "asc"] = Field("desc", description="asc: oldest or smallest first")
+    limit: int = Field(10, ge=1, le=MAX_ROWS_SHOWN)
+
+
+class SpendingReport(Filters):
+    """Exact figures: totals, averages, rankings, monthly evolution, budgets and income. Never add amounts up yourself."""
+    operation: Literal["total", "count", "average", "by_category", "by_month", "budget_status", "monthly_income"] = Field(
+        description="by_category: split or ranking. by_month: evolution, or comparison of months (dates covering all of them). "
+                    "budget_status: one month")
+    transaction_type: Literal["expense", "income"] = "expense"
+
+
+class UpdateExpense(Args):
+    """Correct an expense that is already written down. Send only what changes."""
+    ref: str = Field(description='Reference of the expense, such as "g1"')
+    amount: Optional[float] = Field(None, gt=0, le=1_000_000, description="In euros")
+    category: Optional[str] = Field(None, description="The closest name in the list of categories")
+    description: Optional[str] = Field(None, min_length=1, max_length=200)
+    day: Optional[date] = Day
+
+
+class DeleteExpense(Args):
+    """Remove an expense, only when the user asks for it to be removed."""
+    ref: str = Field(description='Reference of the expense, such as "g1"')
+
+
+class RestoreExpense(Args):
+    """Bring back an expense that was deleted in this conversation."""
+    ref: str = Field(description='Reference of the deleted expense, such as "g1"')
+
+
+READ_TOOLS = {"find_expenses": FindExpenses, "spending_report": SpendingReport}
+WRITE_TOOLS = {
+    "record_expense": RecordExpense, "update_expense": UpdateExpense,
+    "delete_expense": DeleteExpense, "restore_expense": RestoreExpense,
+}
+
+
+def _problem(error: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, e['loc'])) or 'arguments'}: {e['msg']}" for e in error.errors())
+
+
+class Toolbox:
+    """The tools of one user during one message."""
+
+    def __init__(self, user_id: str, expenses: Any, queries: Any, categories: List[str],
+                 today: date, sent_on: date, can_write: bool = True):
+        self._user_id = user_id
+        self._expenses = expenses
+        self._queries = queries
+        self._categories = {format_category(name).lower(): name for name in categories}
+        self._today = today
+        self._sent_on = sent_on
+        self._tools = {**READ_TOOLS, **WRITE_TOOLS} if can_write else READ_TOOLS
+        self._refs: Dict[str, str] = {}
+        self._deletes = 0
+        self.changes: List[Dict[str, Any]] = []  # what was really done, for the memory
+        self.receipts: List[Dict[str, str]] = []  # the same, for the user
+
+    @property
+    def category_names(self) -> List[str]:
+        return [format_category(name) for name in self._categories.values()]
+
+    def declarations(self) -> List[Dict[str, Any]]:
+        return [
+            {"type": "function", "name": name, "description": args.__doc__, "parameters": args.model_json_schema()}
+            for name, args in self._tools.items()
+        ]
+
+    async def call(self, name: str, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Run a tool. Mistakes of the model come back as {"error": ...}; failures of ours are raised."""
+        args = self._tools.get(name)
+        try:
+            if not args:
+                raise ToolError(f"There is no tool called {name}")
+            result = await getattr(self, f"_{name}")(args.model_validate(arguments or {}))
+            logger.info("Tool %s: ok", name)
+            return result
+        except ValidationError as e:
+            error = _problem(e)
+        except (ToolError, UnsupportedQuestion) as e:
+            error = str(e)
+        logger.info("Tool %s: rejected", name)
+        return {"error": error}
+
+    # Names the model sees -----------------------------------------------------
+
+    def ref_for(self, expense_id: Any) -> str:
+        expense_id = str(expense_id)
+        for ref, known in self._refs.items():
+            if known == expense_id:
+                return ref
+        ref = f"g{len(self._refs) + 1}"
+        self._refs[ref] = expense_id
+        return ref
+
+    def _id(self, ref: str) -> str:
+        if ref not in self._refs:
+            raise ToolError(f"There is no expense {ref}. Use find_expenses to get its ref")
+        return self._refs[ref]
+
+    def _category(self, name: str) -> str:
+        found = self._categories.get(name.strip().lower())
+        if not found:
+            raise ToolError(f"There is no category {name}. The categories are: {', '.join(self.category_names)}")
+        return found
+
+    def view(self, expense: Expense) -> Dict[str, Any]:
+        return {
+            "ref": self.ref_for(expense.id), "amount": format_amount(expense.amount, expense.currency),
+            "category": format_category(expense.category), "description": expense.description,
+            "day": expense.date.date().isoformat(),
+        }
+
+    def view_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "ref": self.ref_for(row["id"]), "amount": format_amount(row["amount"], row["currency"]),
+            "category": format_category(row["category"]), "description": row["description"],
+            "day": row["occurred_at"].date().isoformat(),
+        }
+
+    def _done(self, action: str, verb: str, expense: Expense, before: Optional[Expense] = None) -> Dict[str, Any]:
+        amount = format_amount(expense.amount, expense.currency)
+        text = (expense.description or "").strip()
+        day = format_day(expense.date.date(), self._today)
+        self.receipts.append({
+            "amount": amount,
+            "text": f"{verb}: {amount} en {format_category(expense.category)}. {text[:1].upper()}{text[1:]}, {day}.",
+        })
+        change = {"action": action, "expense": self.view(expense)}
+        if before:
+            change["before"] = self.view(before)
+        self.changes.append({**change, "id": str(expense.id)})
+        return {"ok": True, **change}
+
+    # Tools --------------------------------------------------------------------
+
+    async def _record_expense(self, args: RecordExpense) -> Dict[str, Any]:
+        day = args.day or self._sent_on
+        expense = await self._expenses.create_expense(
+            ExpenseCreate(
+                amount=args.amount, category=self._category(args.category), description=args.description.strip(),
+                date=datetime.combine(day, datetime.min.time()), currency=DEFAULT_CURRENCY,
+            ),
+            self._user_id,
+        )
+        return self._done("recorded", "Apuntado", expense)
+
+    async def _update_expense(self, args: UpdateExpense) -> Dict[str, Any]:
+        if not args.model_dump(exclude_none=True, exclude={"ref"}):
+            raise ToolError("Nothing to change was given")
+        expense_id = self._id(args.ref)
+        before = await self._expenses.get_expense(expense_id, self._user_id)
+        updated = before and await self._expenses.update_expense(
+            expense_id,
+            ExpenseUpdate(
+                amount=args.amount, category=self._category(args.category) if args.category else None,
+                description=args.description, date=datetime.combine(args.day, datetime.min.time()) if args.day else None,
+            ),
+            self._user_id,
+        )
+        if not updated:
+            raise ToolError(f"The expense {args.ref} no longer exists")
+        return self._done("updated", "Corregido", updated, before)
+
+    async def _delete_expense(self, args: DeleteExpense) -> Dict[str, Any]:
+        if self._deletes >= MAX_DELETES:
+            raise ToolError(f"At most {MAX_DELETES} expenses can be deleted per message. For more, the user has the web")
+        expense_id = self._id(args.ref)
+        expense = await self._expenses.get_expense(expense_id, self._user_id)
+        if not expense or not await self._expenses.delete_expense(expense_id, self._user_id):
+            raise ToolError(f"The expense {args.ref} no longer exists")
+        self._deletes += 1
+        return self._done("deleted", "Borrado", expense)
+
+    async def _restore_expense(self, args: RestoreExpense) -> Dict[str, Any]:
+        expense = await self._expenses.restore_expense(self._id(args.ref), self._user_id)
+        if not expense:
+            raise ToolError(f"The expense {args.ref} cannot be restored")
+        return self._done("restored", "Recuperado", expense)
+
+    async def _find_expenses(self, args: FindExpenses) -> Dict[str, Any]:
+        rows = await self._query(QuerySpec(operation="list", **self._filters(args)))
+        return {"expenses": [
+            self.view_row(row) for row in rows
+        ], "there_may_be_more": len(rows) == args.limit}
+
+    async def _spending_report(self, args: SpendingReport) -> Dict[str, Any]:
+        rows = await self._query(QuerySpec(**self._filters(args)))
+        return {"rows": [self._readable(row) for row in rows]}
+
+    def _filters(self, args: Filters) -> Dict[str, Any]:
+        return {**args.model_dump(), "categories": [self._category(name) for name in args.categories]}
+
+    async def _query(self, spec: QuerySpec) -> List[Dict[str, Any]]:
+        return await self._queries.execute(*build_query(spec, self._user_id, self._today))
+
+    def _readable(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        out = {}
+        for key, value in row.items():
+            if key == "category":
+                out[key] = format_category(value)
+            elif key in ("total", "average", "budget", "spent", "monthly_income"):
+                out[key] = None if value is None else format_amount(value, row.get("currency"))
+            elif key == "month":
+                out[key] = f"{value:%Y-%m}"
+            elif key != "currency":
+                out[key] = value
+        return out
+
