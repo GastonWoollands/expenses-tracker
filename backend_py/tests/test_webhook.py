@@ -23,14 +23,12 @@ def sign(body, secret=SECRET):
 
 @pytest.fixture
 def received(monkeypatch):
-    messages, seen = [], set()
+    messages = []
 
-    async def process(message):
-        messages.append(message)
+    async def receive(message, signed=True):
+        messages.append((message, signed))
 
-    monkeypatch.setattr(whatsapp.whatsapp_service, "process_whatsapp_message", process)
-    monkeypatch.setattr(whatsapp.whatsapp_service, "is_message_processed", seen.__contains__)
-    monkeypatch.setattr(whatsapp.whatsapp_service, "mark_message_processed", seen.add)
+    monkeypatch.setattr(whatsapp.whatsapp_service, "receive", receive)
     monkeypatch.setenv("WHATSAPP_APP_SECRET", SECRET)
     return messages
 
@@ -43,10 +41,20 @@ def client():
 
 
 @pytest.mark.parametrize("path", ["/webhook", "/whatsapp/webhook"])
-def test_signed_message_is_processed_once(client, received, path):
-    for _ in range(2):
-        assert client.post(path, content=BODY, headers=sign(BODY)).status_code == 200
-    assert len(received) == 1
+def test_signed_message_is_received(client, received, path):
+    assert client.post(path, content=BODY, headers=sign(BODY)).status_code == 200
+    assert [(m["id"], signed) for m, signed in received] == [("wamid.1", True)]
+
+
+def test_meta_is_not_told_ok_if_the_message_cannot_be_stored(received, monkeypatch):
+    async def broken(message):
+        raise ConnectionError("database down")
+
+    monkeypatch.setattr(whatsapp.whatsapp_service, "receive", broken)
+    app = FastAPI()
+    app.include_router(whatsapp.router)
+    response = TestClient(app, raise_server_exceptions=False).post("/webhook", content=BODY, headers=sign(BODY))
+    assert response.status_code == 500  # Meta tries again for days
 
 
 @pytest.mark.parametrize("headers", [{}, sign(BODY, "other"), sign(b"tampered"), {"X-Hub-Signature-256": "sha256="}])
@@ -75,4 +83,4 @@ def test_send_message_is_closed_without_a_valid_token(client, received, monkeypa
     assert client.post("/whatsapp/send_message", json=payload).status_code == 401
     assert received == []
     ok = client.post("/whatsapp/send_message", json=payload, headers={"Authorization": "Bearer t"})
-    assert ok.status_code == 200 and len(received) == 1
+    assert ok.status_code == 200 and [signed for _, signed in received] == [False]

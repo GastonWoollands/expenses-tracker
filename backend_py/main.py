@@ -3,6 +3,9 @@ Expenses Tracker Backend API
 FastAPI backend with Firebase authentication and Neon PostgreSQL database
 """
 
+from contextlib import asynccontextmanager
+
+import asyncpg
 from fastapi import FastAPI, HTTPException, Depends, status, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -28,6 +31,8 @@ logger = logging.getLogger(__name__)
 # Updated imports for Firebase and Neon
 from config.settings import local_now
 from auth.firebase_auth import get_current_user
+from database.neon_client import get_neon
+from database.transaction import open_transaction
 from services.expense_service import ExpenseService
 from services.fixed_expense_service import FixedExpenseService
 from services.llm_service import LLMService
@@ -98,9 +103,19 @@ async def startup_event():
     # The server sleeps, so catch up on anything due since it last ran
     await scheduler_service.apply_due_fixed_expenses()
 
+    # Messages that were waiting, or half done when the previous process stopped
+    from services.whatsapp_service import whatsapp_service
+    await whatsapp_service.inbox.forget_old()
+    if scheduler_service.scheduler:
+        scheduler_service.scheduler.add_job(whatsapp_service.inbox.forget_old, "cron", hour=3, id="forget_old_messages")
+    await whatsapp_service.inbox.start()
+
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Close database connection pool and shutdown scheduler"""
+    """Stop the message queue and the scheduler, and then close the database connections"""
+    from services.whatsapp_service import whatsapp_service
+    await whatsapp_service.inbox.stop()
+
     # Shutdown scheduler first
     from services.scheduler_service import scheduler_service
     await scheduler_service.shutdown()
@@ -278,6 +293,18 @@ async def get_expense(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@asynccontextmanager
+async def editing_expenses():
+    """The bot holds the expenses it is changing until it has answered: do not make the web wait for it."""
+    service = ExpenseService()
+    try:
+        async with open_transaction(get_neon()) as db:
+            await db.execute("SET LOCAL lock_timeout = '3s'")
+            service.neon = db
+            yield service
+    except asyncpg.LockNotAvailableError:
+        raise HTTPException(status_code=409, detail="Guita is changing this expense right now. Try again in a moment.")
+
 @app.put("/expenses/{expense_id}", response_model=Expense)
 async def update_expense(
     expense_id: str,
@@ -286,11 +313,8 @@ async def update_expense(
 ):
     """Update an existing expense"""
     try:
-        expense = await expense_service.update_expense(
-            expense_id, 
-            expense_data, 
-            current_user.uid
-        )
+        async with editing_expenses() as service:
+            expense = await service.update_expense(expense_id, expense_data, current_user.uid)
         if not expense:
             raise HTTPException(status_code=404, detail="Expense not found")
 
@@ -307,7 +331,8 @@ async def delete_expense(
 ):
     """Delete an expense"""
     try:
-        success = await expense_service.delete_expense(expense_id, current_user.uid)
+        async with editing_expenses() as service:
+            success = await service.delete_expense(expense_id, current_user.uid)
         if not success:
             raise HTTPException(status_code=404, detail="Expense not found")
 
@@ -323,7 +348,8 @@ async def restore_expense(
     current_user: User = Depends(get_current_user)
 ):
     """Undo the deletion of an expense"""
-    expense = await expense_service.restore_expense(expense_id, current_user.uid)
+    async with editing_expenses() as service:
+        expense = await service.restore_expense(expense_id, current_user.uid)
     if not expense:
         raise HTTPException(status_code=404, detail="Expense not found")
     return expense

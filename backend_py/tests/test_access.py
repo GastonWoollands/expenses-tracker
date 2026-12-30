@@ -91,23 +91,39 @@ def test_link_message(text, code):
 @pytest.fixture
 def bot(monkeypatch):
     svc = whatsapp.WhatsAppService()
-    svc.replies, svc.linked = [], []
+    svc.replies, svc.linked, svc.stored = [], [], []
 
-    async def reply(number, text):
+    async def send(number, text):
         svc.replies.append(text)
 
-    async def link(code, phone):
+    async def link(self, code, phone):
         svc.linked.append((code, phone))
         return {"name": "Ana", "email": "ana@example.com"} if code == "K7M4Q2XR" else None
 
-    async def nobody(phone):
+    async def nobody(self, phone):
         return None
 
-    monkeypatch.setattr(svc, "send_whatsapp_reply", reply)
-    svc.access = SimpleNamespace(link_phone=link, user_by_phone=nobody)
+    async def add(message_id, kind, payload, sent_at, user_id):
+        svc.stored.append(kind)
+        reply = await svc.answer({"id": 1, "kind": kind, "payload": payload, "sent_at": sent_at}, "db")
+        if reply:
+            await send(payload["from"], reply)
+
+    async def nobody_connecting(number):
+        return False
+
+    async def say(text, signed):
+        stranger = await svc.receive({"id": "m", "from": "34600000000", "type": "text", "text": {"body": text}}, signed)
+        if stranger:
+            await svc.reply_to_stranger(stranger)
+
+    monkeypatch.setattr(svc, "send", send)
+    monkeypatch.setattr(whatsapp.AccessService, "link_phone", link)
+    monkeypatch.setattr(whatsapp.AccessService, "user_by_phone", nobody)
+    monkeypatch.setattr(svc.inbox, "add", add)
+    monkeypatch.setattr(svc.inbox, "is_connecting", nobody_connecting)
     whatsapp.stranger_replies.clear()
-    svc.say = lambda text, **extra: asyncio.run(svc.process_whatsapp_message(
-        {"id": "m", "from": "34600000000", "type": "text", "text": {"body": text}, **extra}))
+    svc.say = lambda text, signed=True: asyncio.run(say(text, signed))
     return svc
 
 
@@ -118,8 +134,8 @@ def test_code_connects_the_number_and_names_the_account(bot):
 
 
 def test_code_is_only_accepted_from_a_message_signed_by_meta(bot):
-    bot.say("Conectar Guita K7M4-Q2XR", id=None)
-    assert bot.linked == []
+    bot.say("Conectar Guita K7M4-Q2XR", signed=False)
+    assert bot.linked == [] and bot.stored == []
 
 
 def test_strangers_get_a_few_replies_at_most(bot):

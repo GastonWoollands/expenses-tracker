@@ -26,6 +26,7 @@ import asyncpg  # noqa: E402
 
 from agent import service as module  # noqa: E402
 from config.categories import CATEGORIES  # noqa: E402
+from database.transaction import Transaction  # noqa: E402
 
 MAX_COST = float(os.getenv("MAX_COST", "0.05"))
 PRICE_IN, PRICE_OUT = float(os.getenv("PRICE_IN", "0.30")), float(os.getenv("PRICE_OUT", "2.50"))  # per million tokens
@@ -113,19 +114,6 @@ def metered(client):
     return SimpleNamespace(aio=SimpleNamespace(interactions=SimpleNamespace(create=counted)))
 
 
-class Database:
-    """Same interface as NeonConfig."""
-
-    def __init__(self, pool):
-        self.fetch, self.fetchrow, self.fetchval, self.execute = pool.fetch, pool.fetchrow, pool.fetchval, pool.execute
-        self._pool = pool
-
-    async def get_pool(self):
-        return self._pool
-
-    get_read_only_pool = get_pool
-
-
 def same(expected, found):
     """Same expenses in any order; the description only has to contain the expected words."""
     left = list(found)
@@ -158,14 +146,18 @@ async def check(number, case, url, limit):
                     "SELECT 'u', $1, id, 'expense', $2, 'EUR', $3, $4, NOW() - make_interval(mins => $6) FROM categories WHERE name = $5",
                     account, amount, text, datetime.combine(day, datetime.min.time()), category, 60 - i)
 
-            agent = module.ExpenseAgent(Database(pool))
+            agent = module.ExpenseAgent()
             answers, trace = [], []
             TRACE.set(trace)
             for message in messages:
                 if len(answers) == len(messages) - 1:
                     untouched = await pool.fetchval("SELECT count(*) FROM active_transactions") == len(before)
                 text, voice = message if isinstance(message, tuple) else (message, False)
-                answers.append(await agent.reply("u", text, NOW.date(), voice=voice))
+                try:
+                    async with pool.acquire() as conn, conn.transaction():
+                        answers.append(await agent.reply(Transaction(conn), "u", text, NOW.date(), voice=voice))
+                except Exception as e:
+                    answers.append(f"FAILED: {type(e).__name__}")
             found = [(float(r["amount"]), r["name"], r["description"], r["occurred_at"].date()) for r in await pool.fetch(
                 "SELECT t.amount, c.name, t.description, t.occurred_at FROM active_transactions t JOIN categories c ON c.id = t.category_id")]
         finally:

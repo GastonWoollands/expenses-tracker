@@ -8,7 +8,6 @@ What the agent can do. The model chooses the tools; the limits live here, not in
 - Deleting can be undone, and a single message can delete only a few expenses.
 """
 
-import asyncio
 import logging
 from collections import defaultdict
 from datetime import date, datetime
@@ -131,8 +130,11 @@ class Toolbox:
     """The tools of one user during one message."""
 
     def __init__(self, user_id: str, expenses: Any, queries: Any, categories: List[str],
-                 today: date, read_on: date, can_write: bool = True, asked: Iterable[str] = (), said: Iterable[str] = ()):
+                 today: date, read_on: date, can_write: bool = True, asked: Iterable[str] = (), said: Iterable[str] = (),
+                 message_id: Any = None):
         self._user_id = user_id
+        self._message_id = message_id
+        self._recorded = 0
         self._expenses = expenses
         self._queries = queries
         # Two stored names can differ only in case: the shared "Technology" and the user's own "technology".
@@ -151,7 +153,6 @@ class Toolbox:
         self.changes: List[Dict[str, Any]] = []  # what was really done, for the memory
         self.receipts: List[str] = []  # the same, for the user
         self.rejected = False  # a change was asked for and not made
-        self.uncertain = False  # a change failed halfway: it may be in the database or not
 
     def declarations(self) -> List[Dict[str, Any]]:
         return [
@@ -168,29 +169,13 @@ class Toolbox:
                 args = self._tools[name].model_validate(arguments or {})
             except ValidationError as e:
                 raise ToolError(_problem(e)) from None
-            run = getattr(self, f"_{name}")(args)
-            result = await (self._to_the_end(run) if name in WRITE_TOOLS else run)
+            result = await getattr(self, f"_{name}")(args)
             logger.info("Tool %s: ok", name)
             return result
         except (ToolError, UnsupportedQuestion) as e:
             self.rejected |= name in WRITE_TOOLS
             logger.info("Tool %s: rejected", name)
             return {"error": str(e)}
-
-    async def _to_the_end(self, change: Any) -> Dict[str, Any]:
-        """A change that has started is finished even if time runs out, so it is known whether it was made."""
-        task = asyncio.ensure_future(change)
-        try:
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-        except (ToolError, asyncio.CancelledError):
-            raise
-        except Exception:
-            self.uncertain = True
-            raise
 
     # Names the model sees -----------------------------------------------------
 
@@ -298,8 +283,10 @@ class Toolbox:
                 amount=args.amount, category=self._category(args.category), description=args.description,
                 date=datetime.combine(day, datetime.min.time()), currency=DEFAULT_CURRENCY,
             ),
-            self._user_id,
+            self._user_id, source="whatsapp" if self._message_id else None,
+            source_message_id=self._message_id, source_item=self._recorded if self._message_id else None,
         )
+        self._recorded += 1
         return self._done("recorded", "Expense saved!", expense)
 
     async def _update_expense(self, args: UpdateExpense) -> Dict[str, Any]:
