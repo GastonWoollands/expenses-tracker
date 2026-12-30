@@ -92,23 +92,23 @@ const People: React.FC = () => {
           </form>
 
           {people && (
-            <div className="g-card" style={{ padding: '8px 12px', overflowX: 'auto' }}>
-              <table className="g-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Persona</th>
-                    <th scope="col">Acceso</th>
-                    <th scope="col">WhatsApp</th>
-                    <th scope="col"><span className="sr-only">Acción</span></th>
+            <div className="g-card" style={{ padding: '8px 12px' }}>
+              <table className="g-table" role="table">
+                <thead role="rowgroup">
+                  <tr role="row">
+                    <th scope="col" role="columnheader">Persona</th>
+                    <th scope="col" role="columnheader">Acceso</th>
+                    <th scope="col" role="columnheader">WhatsApp</th>
+                    <th scope="col" role="columnheader"><span className="sr-only">Acción</span></th>
                   </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                   {people.map((person) => (
-                    <tr key={person.email}>
-                      <th scope="row" style={{ fontWeight: 500 }}>{person.email === profile?.email.toLowerCase() ? 'Tú' : person.email}</th>
-                      <td>{person.is_admin ? 'Administra Guita' : person.has_signed_in ? 'Ha entrado' : 'Aún no ha entrado'}</td>
-                      <td className={person.whatsapp_connected ? undefined : 'g-muted'}>{person.whatsapp_connected ? 'Conectado' : 'Sin conectar'}</td>
-                      <td style={{ textAlign: 'right' }}>
+                    <tr key={person.email} role="row">
+                      <th scope="row" role="rowheader" style={{ fontWeight: 500 }}>{person.email === profile?.email.toLowerCase() ? 'Tú' : person.email}</th>
+                      <td role="cell">{person.is_admin ? 'Administra Guita' : person.has_signed_in ? 'Ha entrado' : 'Aún no ha entrado'}</td>
+                      <td role="cell" className={person.whatsapp_connected ? undefined : 'g-muted'}>{person.whatsapp_connected ? 'Conectado' : 'Sin conectar'}</td>
+                      <td role="cell" style={{ textAlign: 'right' }}>
                         {!person.is_admin && (
                           <button type="button" className="g-button" disabled={busy} aria-label={`Quitar acceso a ${person.email}`} onClick={() => remove(person)}>
                             Quitar

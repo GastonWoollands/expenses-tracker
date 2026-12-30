@@ -70,7 +70,17 @@ html.dark .guita {
 
 .g-page { box-sizing: border-box; width: 100%; max-width: 968px; margin: 0 auto; padding: 16px 24px 48px; font-size: 15px; }
 .g-page header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 32px; }
-.g-table { width: 100%; min-width: 600px; border-collapse: collapse; }
+.g-table { width: 100%; border-collapse: collapse; }
 .g-table th, .g-table td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--g-line); font-weight: inherit; }
 .g-table thead th { font-size: 13px; font-weight: 500; color: var(--g-muted); }
 .g-table tbody tr:last-child > * { border-bottom: 0; }
+/* On a phone each person is a block, so that removing them never hides off screen. */
+@media (max-width: 640px) {
+  .g-table, .g-table tbody { display: block; }
+  .g-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .g-table tr { display: grid; grid-template-columns: 1fr auto; align-items: center; padding: 12px; border-bottom: 1px solid var(--g-line); }
+  .g-table tbody tr:last-child { border-bottom: 0; }
+  .g-table tbody th, .g-table tbody td { padding: 2px 0; border: 0; overflow-wrap: anywhere; }
+  .g-table td:nth-child(3)::before { content: 'WhatsApp: '; }
+  .g-table td:last-child { grid-column: 2; grid-row: 1 / span 3; padding-left: 12px; }
+}
