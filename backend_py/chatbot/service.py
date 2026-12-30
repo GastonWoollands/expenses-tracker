@@ -67,6 +67,9 @@ class ChatbotService:
             self.executor = QueryExecutor(self._neon_client)
         return self.executor
 
+    async def category_names(self, user_id: str) -> List[str]:
+        return await self._get_executor().category_names(user_id)
+
     async def process_message(
         self,
         text: str,

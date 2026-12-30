@@ -47,12 +47,15 @@ def service(monkeypatch):
 
     async def create(expense, user_id):
         saved.append((expense, user_id))
-        return SimpleNamespace(id="1")
+        return SimpleNamespace(id="1", **expense.model_dump())
 
     async def user(phone):
         return "user-1"
 
-    svc.expense_service = SimpleNamespace(create_expense=create)
+    async def nothing(user_id):
+        return None
+
+    svc.expense_service = SimpleNamespace(create_expense=create, get_last_recorded=nothing)
     monkeypatch.setattr(svc, "get_user_by_phone", user)
     monkeypatch.setattr(module, "classify_expense_llm", lambda text, today: {
         "category": "Services", "amount": 30, "datetime": None, "description": "gas"})
@@ -184,15 +187,6 @@ def test_too_long_question_is_answered_and_never_saved(service):
     assert service.saved == [] and "demasiado largo" in replies[0]
 
 
-def test_voice_note_confirmed_after_midnight_keeps_its_day(service):
-    service.client = meta(200, {})
-    module.voice_session_store.set_pending("34600000000", module.PendingVoiceExpense(
-        user_id="user-1", raw_transcription="gasté 20 en taxi", normalized_text="gasté 20 en taxi",
-        avg_logprob=None, created_at=datetime.now(), sent_on=date(2026, 12, 31)))
-    send(service, "sí", 2027, 1, 1, 0, 3)
-    assert service.saved[0][0].date == datetime(2026, 12, 31)
-
-
 def voice_note(service, monkeypatch, transcribe):
     replies = []
 
@@ -211,18 +205,19 @@ def voice_note(service, monkeypatch, transcribe):
     monkeypatch.setattr(module, "normalize_expense_transcription", lambda text: text)
     monkeypatch.setattr(
         "chatbot.service.get_chatbot_service", lambda: SimpleNamespace(process_message=not_a_question))
-    module.voice_session_store.clear("34600000000")
     asyncio.run(service.process_whatsapp_message({
         "id": "v", "from": "34600000000", "type": "audio", "timestamp": epoch(2026, 12, 10, 12, 0),
         "audio": {"id": "m", "mime_type": "audio/ogg; codecs=opus"}}))
     return replies
 
 
-def test_voice_note_asks_before_saving(service, monkeypatch):
-    replies = voice_note(service, monkeypatch, lambda audio: TranscriptionResult("gasté 20 en taxi", -0.2, False))
-    assert len(replies) == 1 and "«gasté 20 en taxi»" in replies[0] and service.saved == []
-    send(service, "sí", 2026, 12, 10, 12, 1)
-    assert len(service.saved) == 1
+@pytest.mark.parametrize("unclear", [False, True])
+def test_voice_note_is_saved_with_a_single_reply_that_shows_what_was_heard(service, monkeypatch, unclear):
+    replies = voice_note(service, monkeypatch, lambda audio: TranscriptionResult("gasté 30 en gas", -0.2, unclear))
+    assert [e.date for e, _ in service.saved] == [datetime(2026, 12, 10)]
+    assert len(replies) == 1 and replies[0].startswith("Apuntado: 30,00 € en Servicios.")
+    assert "«gasté 30 en gas»" in replies[0] and "«borra»" in replies[0]
+    assert ("No se oía muy bien" in replies[0]) == unclear
 
 
 def test_silent_voice_note_saves_nothing(service, monkeypatch):
@@ -231,4 +226,4 @@ def test_silent_voice_note_saves_nothing(service, monkeypatch):
 
     replies = voice_note(service, monkeypatch, silent)
     assert replies == ["No he entendido la nota de voz. Vuelve a enviarla o escríbeme el gasto."]
-    assert service.saved == [] and module.voice_session_store.get_pending("34600000000") is None
+    assert service.saved == []
