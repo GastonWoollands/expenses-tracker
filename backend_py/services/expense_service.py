@@ -907,10 +907,10 @@ class ExpenseService:
         return Expense(
             id=str(data["id"]),
             user_id=data["user_id"],
-            category=category_name,
+            category=category_name or "Uncategorized",
             category_id=str(data.get("category_id", "")),
             amount=float(data["amount"]),
-            description=data.get("description", ""),
+            description=data.get("description") or "Sin descripción",
             date=data.get("occurred_at") or data.get("created_at"),
             currency=data.get("currency", "EUR"),  # Default to EUR if not specified
             is_fixed=bool(data.get("is_fixed", False)),  # Get from database, default to False

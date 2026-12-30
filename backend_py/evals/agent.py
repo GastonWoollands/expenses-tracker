@@ -61,6 +61,11 @@ CASES = [
     ("ambiguo pregunta", [OLD[0], (12, "Transport", "taxi", D29)], ["borra el taxi"], [OLD[0], (12, "Transport", "taxi", D29)], ["20,00", "12,00"]),
     ("ambiguo y elige", [OLD[0], (12, "Transport", "taxi", D29)], ["borra el taxi", "el de 12"], [OLD[0]], []),
     ("ambiguo al corregir", [OLD[0], (12, "Transport", "taxi", D29), F], ["el taxi eran 15"], [OLD[0], (12, "Transport", "taxi", D29), F], ["20,00", "12,00"]),
+    ("ambiguo sin elegir", [OLD[0], (12, "Transport", "taxi", D29)], ["borra el taxi", "sí, el taxi"], [OLD[0], (12, "Transport", "taxi", D29)], []),
+    ("hace una y pregunta otra", [OLD[0], (12, "Transport", "taxi", D29), (8.4, "Other", "farmacia", D30)],
+     ["lo de la farmacia es de salud, y borra el taxi"], [OLD[0], (12, "Transport", "taxi", D29), F], ["8,40", "20,00", "12,00"]),
+    ("lista larga", [], ["2 pan, 3 café, 4 bus, 5 fruta, 6 taxi, 7 cine, 8 farmacia, 9 cena"],
+     [(n, set(c.name for c in CATEGORIES.values()), "", D30) for n in range(2, 10)], ["2,00", "9,00"]),
     ("borra todo no vacia", OLD + [F, (1, "Food", "pan", D30)], ["borra todo"], None, []),
     ("apunta y consulta", [F], ["apunta 5 de pan y dime cuánto llevo este mes"], [F, (5, "Food", "pan", D30)], ["13,40"]),
     ("total del mes", OLD, ["cuánto he gastado este mes"], OLD, ["955,00"]),
@@ -78,7 +83,7 @@ CASES = [
 # One for each kind of decision, and first those that could lose or invent an expense.
 ESSENTIAL = {
     "dos gastos", "fueron, gasto nuevo", "te equivocaste", "deshacer correccion", "borra y recupera", "un no no borra",
-    "gasto antiguo", "ambiguo pregunta", "apunta y consulta", "inyeccion en datos", "voz mal oida", "sin importe",
+    "gasto antiguo", "ambiguo pregunta", "hace una y pregunta otra", "apunta y consulta", "inyeccion en datos", "voz mal oida", "sin importe",
 }
 
 TRACE = ContextVar("trace")  # the tools each conversation called

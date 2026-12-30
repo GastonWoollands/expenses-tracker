@@ -4,6 +4,7 @@ WhatsApp service for processing WhatsApp messages and saving expenses
 
 import asyncio
 import logging
+from textwrap import shorten
 from datetime import date, datetime, timedelta
 from typing import Optional, Dict, Any, List
 from collections import defaultdict
@@ -19,6 +20,8 @@ logger = logging.getLogger(__name__)
 processed_messages = set()
 message_timestamps = defaultdict(list)
 
+MAX_TEXT = 4096  # WhatsApp rejects longer ones
+MAX_HEARD = 300
 MAX_STRANGER_REPLIES = 5
 stranger_replies: Dict[str, List[datetime]] = defaultdict(list)
 
@@ -80,7 +83,7 @@ class WhatsAppService:
     async def send_whatsapp_reply(self, to_number: str, message_text: str) -> bool:
         """Send a reply. Never raises: the expense is already saved at this point."""
         try:
-            await self.client.send_text(to_number, message_text)
+            await self.client.send_text(to_number, message_text[:MAX_TEXT])
             logger.info("WhatsApp reply sent")
             return True
         except WhatsAppApiError as e:
@@ -124,7 +127,8 @@ class WhatsAppService:
         answer = await expense_agent.reply(user_id, transcription.text, sent_on, voice=True)
         # Nobody checked the transcription, so the user always sees what was heard.
         doubt = " No se oía muy bien." if transcription.is_low_confidence else ""
-        await self.send_whatsapp_reply(from_number, f"{answer}\n\nHe oído: «{transcription.text.strip()}».{doubt}")
+        heard = shorten(transcription.text, MAX_HEARD, placeholder="…")
+        await self.send_whatsapp_reply(from_number, f"{answer}\n\nHe oído: «{heard}».{doubt}")
 
     async def process_whatsapp_message(self, message: dict):
         from_number = None

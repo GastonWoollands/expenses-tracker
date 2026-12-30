@@ -109,6 +109,11 @@ def test_voice_note_gets_a_single_reply_that_shows_what_was_heard(service, monke
     assert ("No se oía muy bien" in replies[0]) == unclear
 
 
+def test_long_voice_note_fits_in_a_whatsapp_message(service, monkeypatch):
+    replies = voice_note(service, monkeypatch, lambda audio: TranscriptionResult("gasté mucho " * 400, -0.2, False))
+    assert len(replies) == 1 and len(replies[0]) < 500
+
+
 def test_silent_voice_note_never_reaches_the_agent(service, monkeypatch):
     def silent(audio):
         raise ValueError("No speech in the audio")

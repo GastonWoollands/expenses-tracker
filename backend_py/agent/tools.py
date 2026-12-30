@@ -8,7 +8,9 @@ What the agent can do. The model chooses the tools; the limits live here, not in
 - Deleting can be undone, and a single message can delete only a few expenses.
 """
 
+import asyncio
 import logging
+from collections import defaultdict
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Literal, Optional, Set
 
@@ -24,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 MAX_DELETES = 3
 MAX_ROWS_SHOWN = 30
+MAX_ASKED = 10
 Amount = Field(gt=0, le=1_000_000, description="In euros")
 Day = Field(None, description="YYYY-MM-DD")
 
@@ -33,7 +36,7 @@ class ToolError(ValueError):
 
 
 class Args(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
 class RecordExpense(Args):
@@ -123,24 +126,29 @@ class Toolbox:
     """The tools of one user during one message."""
 
     def __init__(self, user_id: str, expenses: Any, queries: Any, categories: List[str],
-                 today: date, sent_on: date, can_write: bool = True, asked: Iterable[str] = ()):
+                 today: date, read_on: date, can_write: bool = True, asked: Iterable[str] = ()):
         self._user_id = user_id
         self._expenses = expenses
         self._queries = queries
-        self._categories = {format_category(name).lower(): name for name in categories}
-        self._today = today
-        self._sent_on = sent_on
+        # Two stored names can read the same: the shared "Food" and the user's own "Comida".
+        self._categories: Dict[str, List[str]] = defaultdict(list)
+        for name in categories:
+            self._categories[format_category(name).lower()].append(name)
+        self._today = today  # the day the message was written: "ayer" is relative to it
+        self._read_on = read_on
         self._tools = {**READ_TOOLS, **WRITE_TOOLS} if can_write else READ_TOOLS
         self._refs: Dict[str, str] = {}
         self._deletes = 0
         self._doubtful: Set[str] = set()
-        self._asked = set(asked)
+        self._asked = list(asked)[:MAX_ASKED]
         self.changes: List[Dict[str, Any]] = []  # what was really done, for the memory
-        self.receipts: List[Dict[str, str]] = []  # the same, for the user
+        self.receipts: List[str] = []  # the same, for the user
+        self.rejected = False  # a change was asked for and not made
+        self.uncertain = False  # a change failed halfway: it may be in the database or not
 
     @property
     def category_names(self) -> List[str]:
-        return [format_category(name) for name in self._categories.values()]
+        return [format_category(names[-1]) for names in self._categories.values()]
 
     def declarations(self) -> List[Dict[str, Any]]:
         return [
@@ -150,19 +158,36 @@ class Toolbox:
 
     async def call(self, name: str, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         """Run a tool. Mistakes of the model come back as {"error": ...}; failures of ours are raised."""
-        args = self._tools.get(name)
         try:
-            if not args:
+            if name not in self._tools:
                 raise ToolError(f"There is no tool called {name}")
-            result = await getattr(self, f"_{name}")(args.model_validate(arguments or {}))
+            try:
+                args = self._tools[name].model_validate(arguments or {})
+            except ValidationError as e:
+                raise ToolError(_problem(e)) from None
+            run = getattr(self, f"_{name}")(args)
+            result = await (self._to_the_end(run) if name in WRITE_TOOLS else run)
             logger.info("Tool %s: ok", name)
             return result
-        except ValidationError as e:
-            error = _problem(e)
         except (ToolError, UnsupportedQuestion) as e:
-            error = str(e)
-        logger.info("Tool %s: rejected", name)
-        return {"error": error}
+            self.rejected |= name in WRITE_TOOLS
+            logger.info("Tool %s: rejected", name)
+            return {"error": str(e)}
+
+    async def _to_the_end(self, change: Any) -> Dict[str, Any]:
+        """A change that has started is finished even if time runs out, so it is known whether it was made."""
+        task = asyncio.ensure_future(change)
+        try:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        except (ToolError, asyncio.CancelledError):
+            raise
+        except Exception:
+            self.uncertain = True
+            raise
 
     # Names the model sees -----------------------------------------------------
 
@@ -183,12 +208,15 @@ class Toolbox:
     def _only(self, args: Any) -> str:
         """The expense to touch, unless the model itself sees that it could be another one."""
         expense_id = self._id(args.ref)
-        if expense_id in self._asked:  # the user has just answered which one
-            return expense_id
         doubtful = {ref for ref in args.also_fits if ref != args.ref}
         if doubtful:
             self._doubtful |= doubtful | {args.ref}
-        if args.ref in self._doubtful:  # until the user answers, in another message
+        if expense_id in self._asked:
+            if doubtful:
+                raise ToolError("Nothing was changed. You asked the user which of these they meant: if their answer "
+                                "chooses this one, call again with also_fits empty. If not, ask again")
+            self._doubtful.clear()  # the user has chosen
+        elif args.ref in self._doubtful:  # until the user answers, in another message
             raise ToolError("Nothing was changed: several expenses fit. Show them to the user and ask which one")
         return expense_id
 
@@ -196,12 +224,19 @@ class Toolbox:
         """The answer asks the user to choose between these expenses."""
         self._doubtful |= set(refs)
 
+    async def view_asked(self) -> List[Dict[str, Any]]:
+        found = [await self._expenses.get_expense(expense_id, self._user_id) for expense_id in self._asked]
+        return [self.view(expense) for expense in found if expense]
+
     @property
     def doubtful(self) -> List[str]:
         """Expenses the user has to choose from. To be passed as `asked` with their next message."""
         return [self._refs[ref] for ref in self._doubtful if ref in self._refs]
 
     def _category(self, name: str) -> str:
+        return self._stored_categories(name)[-1]
+
+    def _stored_categories(self, name: str) -> List[str]:
         found = self._categories.get(name.strip().lower())
         if not found:
             raise ToolError(f"There is no category {name}. The categories are: {', '.join(self.category_names)}")
@@ -227,11 +262,8 @@ class Toolbox:
     def _done(self, action: str, verb: str, expense: Expense, before: Optional[Expense] = None) -> Dict[str, Any]:
         amount = format_amount(expense.amount, expense.currency)
         text = (expense.description or "").strip()
-        day = format_day(expense.date.date(), self._today)
-        self.receipts.append({
-            "amount": amount,
-            "text": f"{verb}: {amount} en {format_category(expense.category)}. {text[:1].upper()}{text[1:]}, {day}.",
-        })
+        day = format_day(expense.date.date(), self._read_on)
+        self.receipts.append(f"{verb}: {amount} en {format_category(expense.category)}. {text[:1].upper()}{text[1:]}, {day}.")
         change: Dict[str, Any] = {"action": action, "expense": self.view(expense)}
         if before:
             change["before"] = self.view(before)
@@ -241,10 +273,10 @@ class Toolbox:
     # Tools --------------------------------------------------------------------
 
     async def _record_expense(self, args: RecordExpense) -> Dict[str, Any]:
-        day = args.day or self._sent_on
+        day = args.day or self._today
         expense = await self._expenses.create_expense(
             ExpenseCreate(
-                amount=args.amount, category=self._category(args.category), description=args.description.strip(),
+                amount=args.amount, category=self._category(args.category), description=args.description,
                 date=datetime.combine(day, datetime.min.time()), currency=DEFAULT_CURRENCY,
             ),
             self._user_id,
@@ -279,7 +311,10 @@ class Toolbox:
         return self._done("deleted", "Borrado", expense)
 
     async def _restore_expense(self, args: RestoreExpense) -> Dict[str, Any]:
-        expense = await self._expenses.restore_expense(self._id(args.ref), self._user_id)
+        expense_id = self._id(args.ref)
+        if await self._expenses.get_expense(expense_id, self._user_id):
+            raise ToolError(f"The expense {args.ref} is not deleted, so there is nothing to restore")
+        expense = await self._expenses.restore_expense(expense_id, self._user_id)
         if not expense:
             raise ToolError(f"The expense {args.ref} cannot be restored")
         return self._done("restored", "Recuperado", expense)
@@ -295,7 +330,7 @@ class Toolbox:
         return {"rows": [self._readable(row) for row in rows]}
 
     def _filters(self, args: Filters) -> Dict[str, Any]:
-        return {**args.model_dump(), "categories": [self._category(name) for name in args.categories]}
+        return {**args.model_dump(), "categories": [stored for name in args.categories for stored in self._stored_categories(name)]}
 
     async def _query(self, spec: QuerySpec) -> List[Dict[str, Any]]:
         return await self._queries.execute(*build_query(spec, self._user_id, self._today))
