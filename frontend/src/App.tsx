@@ -6,36 +6,26 @@ import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ThemeProvider } from './contexts/ThemeContext';
-import { Login, Register, Dashboard, Expenses, Budget, Analytics, FixedExpenses } from './pages';
+import { Login, ConnectWhatsApp, People, NoAccess, Dashboard, Expenses, Budget, Analytics, FixedExpenses } from './pages';
 import { Layout, LoadingSpinner } from './components';
 import ErrorBoundary from './components/ErrorBoundary';
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, loading } = useAuth();
+  const { access } = useAuth();
 
-  if (loading) {
-    return <LoadingSpinner />;
-  }
-
-  if (!user) {
-    return <Navigate to="/login" replace />;
-  }
-
+  if (access === 'loading') return <LoadingSpinner />;
+  if (access === 'signed_out') return <Navigate to="/login" replace />;
+  if (access !== 'granted') return <NoAccess />;
   return <>{children}</>;
 };
 
 const PublicRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user, loading } = useAuth();
+  const { access, whatsApp } = useAuth();
 
-  if (loading) {
-    return <LoadingSpinner />;
-  }
-
-  if (user) {
-    return <Navigate to="/dashboard" replace />;
-  }
-
-  return <>{children}</>;
+  if (access === 'loading') return <LoadingSpinner />;
+  if (access === 'signed_out') return <>{children}</>;
+  if (access !== 'granted') return <NoAccess />;
+  return <Navigate to={whatsApp?.connected ? '/dashboard' : '/connect'} replace />;
 };
 
 const AppRoutes: React.FC = () => {
@@ -54,14 +44,8 @@ const AppRoutes: React.FC = () => {
                 </PublicRoute>
               }
             />
-            <Route
-              path="/register"
-              element={
-                <PublicRoute>
-                  <Register />
-                </PublicRoute>
-              }
-            />
+            <Route path="/connect" element={<ProtectedRoute><ConnectWhatsApp /></ProtectedRoute>} />
+            <Route path="/people" element={<ProtectedRoute><People /></ProtectedRoute>} />
 
             {/* Protected routes */}
             <Route

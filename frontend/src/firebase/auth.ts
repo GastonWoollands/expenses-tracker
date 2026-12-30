@@ -3,15 +3,15 @@
  */
 
 import { 
-  createUserWithEmailAndPassword,
+  GoogleAuthProvider,
   signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
   onAuthStateChanged
 } from 'firebase/auth'
 import { auth } from './config'
 
-// Get User type from the return type of createUserWithEmailAndPassword
-type User = Awaited<ReturnType<typeof createUserWithEmailAndPassword>>['user']
+type User = Awaited<ReturnType<typeof signInWithEmailAndPassword>>['user']
 
 // Firebase auth errors have a code property
 export interface AuthError {
@@ -27,14 +27,13 @@ export type AuthUser = {
   emailVerified: boolean
 }
 
-export const signUp = async (email: string, password: string): Promise<{ user: User | null; error: AuthError | null }> => {
-  try {
-    const userCredential = await createUserWithEmailAndPassword(auth, email, password)
-    return { user: userCredential.user, error: null }
-  } catch (error: any) {
-    console.error('Error signing up:', error)
-    return { user: null, error: { code: error.code || 'unknown', message: error.message || 'An error occurred' } }
-  }
+/** Opens Google's window. Must be called straight from a click or the browser blocks it. */
+export const signInWithGoogle = async (): Promise<void> => {
+  const google = new GoogleAuthProvider()
+  // Always ask which account: an invitation is for one of them.
+  google.setCustomParameters({ prompt: 'select_account' })
+  // A popup, not a redirect: redirects need third-party storage, which browsers block.
+  await signInWithPopup(auth, google)
 }
 
 export const signIn = async (email: string, password: string): Promise<{ user: User | null; error: AuthError | null }> => {
@@ -94,7 +93,6 @@ export const getSession = async (): Promise<string | null> => {
       return null
     }
     
-    console.log('Token obtained successfully, length:', token.length)
     return token
   } catch (error) {
     console.error('Error getting session:', error)
