@@ -17,6 +17,7 @@ router = APIRouter(prefix="/api/v1", tags=["account"])
 
 class WhatsAppStatus(BaseModel):
     connected: bool
+    waiting_for_code: bool
     phone_ending: Optional[str] = None
 
 
@@ -40,7 +41,11 @@ class Person(BaseModel):
 @router.get("/whatsapp", response_model=WhatsAppStatus)
 async def whatsapp_status(user: User = Depends(get_current_user)):
     phone = user.phone_number
-    return WhatsAppStatus(connected=bool(phone), phone_ending=phone[-2:] if phone else None)
+    return WhatsAppStatus(
+        connected=bool(phone),
+        waiting_for_code=await AccessService().has_link_code(user.uid),
+        phone_ending=phone[-2:] if phone else None,
+    )
 
 
 @router.post("/whatsapp/link", response_model=WhatsAppLink)

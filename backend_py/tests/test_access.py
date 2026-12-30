@@ -45,6 +45,10 @@ def api(monkeypatch):
     async def everyone(self):
         return []
 
+    async def no_code(self, user_id):
+        return False
+
+    monkeypatch.setattr(firebase_auth.AccessService, "has_link_code", no_code)
     monkeypatch.setattr(firebase_auth.firebase_auth_service, "verify_token", verify)
     monkeypatch.setattr(firebase_auth.AccessService, "sign_in", sign_in)
     monkeypatch.setattr(firebase_auth.AccessService, "people", everyone)
@@ -60,6 +64,7 @@ def api(monkeypatch):
     ("/expenses", "stranger", 403, "not_invited"),
     ("/api/v1/people", "guest", 403, "admin_only"),
     ("/api/v1/people", "admin", 200, None),
+    ("/api/v1/users/me", "guest", 200, None),
 ])
 def test_who_gets_in(api, path, token, status, detail):
     response = api(path, token)
@@ -68,7 +73,8 @@ def test_who_gets_in(api, path, token, status, detail):
 
 
 def test_status_shows_only_the_end_of_the_number(api):
-    assert api("/api/v1/whatsapp", "guest").json() == {"connected": True, "phone_ending": "12"}
+    assert api("/api/v1/whatsapp", "guest").json() == {
+        "connected": True, "waiting_for_code": False, "phone_ending": "12"}
 
 
 @pytest.mark.parametrize("text, code", [

@@ -132,6 +132,12 @@ class AccessService:
         )
         return code, expires_at
 
+    async def has_link_code(self, user_id: str) -> bool:
+        """Whether a code is still waiting to be sent."""
+        return await self.neon.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM whatsapp_link_codes WHERE user_id = $1 AND expires_at > NOW())", user_id
+        )
+
     async def link_phone(self, code: str, phone: str) -> Optional[Dict[str, Any]]:
         """Give the number to whoever asked for the code. None if it is wrong, used or expired."""
         pool = await self.neon.get_pool()

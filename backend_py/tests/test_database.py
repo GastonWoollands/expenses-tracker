@@ -15,7 +15,7 @@ import pytest
 
 from chatbot.query_spec import QuerySpec, build_query
 from models.expense import ExpenseUpdate
-from services.access_service import AccessService, link_code_in
+from services.access_service import AccessService
 from services.budget_service import BudgetService
 from services.expense_service import ExpenseService
 from services.fixed_expense_service import FixedExpenseService
@@ -334,7 +334,9 @@ def test_whatsapp_number_belongs_to_whoever_sends_the_code_from_it():
         first, _ = await access.create_link_code("u")
         code, _ = await access.create_link_code("u")
         assert await access.link_phone(first, "34600000000") is None
+        assert await access.has_link_code("u") and not await access.has_link_code("v")
         assert (await access.link_phone(code, "34600000000"))["email"] == "a@example.com"
+        assert not await access.has_link_code("u")
         assert await access.user_by_phone("34600000000") == "u"
         assert await db.fetchval("SELECT phone_number FROM users WHERE id = 'v'") is None
         assert await access.link_phone(code, "34611111111") is None  # single use
