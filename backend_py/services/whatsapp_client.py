@@ -4,6 +4,7 @@ Thin client for the WhatsApp Cloud API (Meta Graph API).
 
 import logging
 import os
+import re
 from typing import Any, Dict, Optional
 
 import httpx
@@ -59,6 +60,7 @@ class WhatsAppClient:
         self._token = access_token or os.getenv("WHATSAPP_ACCESS_TOKEN")
         self._phone_number_id = phone_number_id or os.getenv("WHATSAPP_PHONE_NUMBER_ID")
         self._transport = transport
+        self._display_number: Optional[str] = None
 
     def _http(self, timeout: float) -> httpx.AsyncClient:
         if not self._token:
@@ -68,6 +70,17 @@ class WhatsAppClient:
             transport=self._transport,
             headers={"Authorization": f"Bearer {self._token}"},
         )
+
+    async def display_number(self) -> str:
+        """The bot's own number, digits only, for wa.me links."""
+        if not self._display_number:
+            async with self._http(10.0) as http:
+                response = await http.get(
+                    f"{GRAPH_BASE_URL}/{self._phone_number_id}", params={"fields": "display_phone_number"}
+                )
+            _raise_for_error(response)
+            self._display_number = re.sub(r"\D", "", response.json()["display_phone_number"])
+        return self._display_number
 
     async def send_text(self, to_number: str, text: str) -> None:
         if not self._phone_number_id:

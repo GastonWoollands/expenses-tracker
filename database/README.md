@@ -11,6 +11,9 @@ migración se ejecuta a mano **antes** de desplegar el código que la usa; la AP
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/001_inbox_soft_delete_recurring.sql
 ```
 
+`002_invited_users.sql` da acceso a los usuarios que ya existan. Si solo hay uno, queda como administrador;
+si hay varios, hay que marcarlo a mano: `UPDATE invitations SET is_admin = TRUE WHERE email = '...'`.
+
 Las lecturas usan la vista `active_transactions`, que excluye los gastos borrados (`deleted_at`).
 
 Los tests de `backend_py/tests/test_database.py` ejecutan el SQL en un Postgres local y se omiten si no

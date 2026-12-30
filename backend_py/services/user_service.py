@@ -57,17 +57,6 @@ class UserService:
                 stripped = value.strip()
                 return stripped if stripped else None
             
-            # Check if phone_number is being updated and if it's already taken
-            # Only check uniqueness if phone_number is not None and not empty
-            normalized_phone = normalize_value(user_update.phone_number) if user_update.phone_number is not None else None
-            if normalized_phone:
-                existing_user = await self.neon.fetchrow(
-                    "SELECT id FROM users WHERE phone_number = $1 AND id != $2",
-                    normalized_phone, user_id
-                )
-                if existing_user:
-                    raise ValueError("Phone number already exists")
-            
             # Build update query dynamically
             # Convert empty strings to None (NULL in database)
             
@@ -76,10 +65,6 @@ class UserService:
                 updates["name"] = normalize_value(user_update.name)
             if user_update.surname is not None:
                 updates["surname"] = normalize_value(user_update.surname)
-            if user_update.phone_number is not None:
-                updates["phone_number"] = normalize_value(user_update.phone_number)
-            if user_update.email is not None:
-                updates["email"] = normalize_value(user_update.email)
             
             if not updates:
                 # No updates to make, return current profile
