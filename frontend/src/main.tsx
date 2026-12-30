@@ -1,6 +1,8 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import '@fontsource-variable/figtree'
 import './index.css'
+import './styles/guita.css'
 import App from './App.tsx'
 
 // Global error handlers to catch silent failures

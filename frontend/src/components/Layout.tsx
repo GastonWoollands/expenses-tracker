@@ -15,12 +15,14 @@ import {
   Menu,
   X,
   Repeat,
+  MessageCircle,
+  Users,
 } from 'lucide-react';
 import { useState } from 'react';
 import { ThemeToggle } from '.';
 
 const Layout: React.FC = () => {
-  const { user, logout } = useAuth();
+  const { user, logout, profile, whatsApp } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -31,6 +33,8 @@ const Layout: React.FC = () => {
     { name: 'Fixed Expenses', href: '/fixed-expenses', icon: Repeat },
     { name: 'Budget', href: '/budget', icon: Wallet },
     { name: 'Analytics', href: '/analytics', icon: BarChart3 },
+    ...(whatsApp?.connected ? [] : [{ name: 'Conectar WhatsApp', href: '/connect', icon: MessageCircle }]),
+    ...(profile?.is_admin ? [{ name: 'Personas', href: '/people', icon: Users }] : []),
   ];
 
   const handleLogout = async () => {
