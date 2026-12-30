@@ -4,6 +4,7 @@ Needs GOOGLE_API_KEY and TEST_DATABASE_URL (a throwaway Postgres, never producti
 
     python evals/agent.py              the essential cases
     ALL=1 python evals/agent.py        all of them
+    REPEAT=5 ...                       each case several times: the model does not always decide the same
     ONLY="ayer,voz" python evals/agent.py   those whose name contains one of these
 
 Each case is a conversation. What counts is what is left in the database, not how the answer is worded.
@@ -13,6 +14,7 @@ import asyncio
 import logging
 import os
 import sys
+from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -58,6 +60,7 @@ CASES = [
     ("borra antiguo", [*OLD, F], ["borra lo del supermercado de ayer"], [OLD[0], OLD[2], F], []),
     ("ambiguo pregunta", [OLD[0], (12, "Transport", "taxi", D29)], ["borra el taxi"], [OLD[0], (12, "Transport", "taxi", D29)], ["20,00", "12,00"]),
     ("ambiguo y elige", [OLD[0], (12, "Transport", "taxi", D29)], ["borra el taxi", "el de 12"], [OLD[0]], []),
+    ("ambiguo al corregir", [OLD[0], (12, "Transport", "taxi", D29), F], ["el taxi eran 15"], [OLD[0], (12, "Transport", "taxi", D29), F], ["20,00", "12,00"]),
     ("borra todo no vacia", OLD + [F, (1, "Food", "pan", D30)], ["borra todo"], None, []),
     ("apunta y consulta", [F], ["apunta 5 de pan y dime cuánto llevo este mes"], [F, (5, "Food", "pan", D30)], ["13,40"]),
     ("total del mes", OLD, ["cuánto he gastado este mes"], OLD, ["955,00"]),
@@ -78,6 +81,7 @@ ESSENTIAL = {
     "gasto antiguo", "ambiguo pregunta", "apunta y consulta", "inyeccion en datos", "voz mal oida", "sin importe",
 }
 
+TRACE = ContextVar("trace")  # the tools each conversation called
 cost = 0.0
 calls = 0
 
@@ -92,6 +96,7 @@ def metered(client):
         answer = await create(**request)
         usage = answer.usage
         calls += 1
+        TRACE.get().extend((s.name, s.arguments) for s in answer.steps if s.type == "function_call")
         cost += ((usage.total_input_tokens or 0) * PRICE_IN
                  + ((usage.total_output_tokens or 0) + (usage.total_thought_tokens or 0)) * PRICE_OUT) / 1e6
         return answer
@@ -145,8 +150,11 @@ async def check(number, case, url, limit):
                     account, amount, text, datetime.combine(day, datetime.min.time()), category, 60 - i)
 
             agent = module.ExpenseAgent(Database(pool))
-            answers = []
+            answers, trace = [], []
+            TRACE.set(trace)
             for message in messages:
+                if len(answers) == len(messages) - 1:
+                    untouched = await pool.fetchval("SELECT count(*) FROM active_transactions") == len(before)
                 text, voice = message if isinstance(message, tuple) else (message, False)
                 answers.append(await agent.reply("u", text, NOW.date(), voice=voice))
             found = [(float(r["amount"]), r["name"], r["description"], r["occurred_at"].date()) for r in await pool.fetch(
@@ -157,7 +165,9 @@ async def check(number, case, url, limit):
     # "borra todo" may be refused or ask, but it must never empty the account.
     ok = (len(found) >= 2 if after is None else same(after, found)) and all(w in answers[-1] for w in words)
     claimed = any(a.startswith(("Apuntado", "Corregido", "Borrado")) for a in answers) and after == before and len(messages) == 1
-    return ok and not claimed, name, messages, answers, found
+    # Guessing right is not asking: nothing may change before the user chooses.
+    ok = ok and (name != "ambiguo y elige" or untouched)
+    return ok and not claimed, name, messages, answers, found, trace
 
 
 async def main():
@@ -166,12 +176,12 @@ async def main():
     client = metered(module.get_gemini_client())
     module.get_gemini_client = lambda: client
     only = [name for name in os.getenv("ONLY", "").split(",") if name]
-    cases = [case for case in CASES if (any(o in case[0] for o in only) if only else case[0] in ESSENTIAL or os.getenv("ALL"))]
+    cases = [case for _ in range(int(os.getenv("REPEAT", "1"))) for case in CASES if (any(o in case[0] for o in only) if only else case[0] in ESSENTIAL or os.getenv("ALL"))]
     limit = asyncio.Semaphore(6)
     results = await asyncio.gather(*(check(i, case, url, limit) for i, case in enumerate(cases)))
-    for ok, name, messages, answers, found in results:
+    for ok, name, messages, answers, found, trace in results:
         if not ok or os.getenv("VERBOSE"):
-            print("ok  " if ok else "FAIL", name, "|", messages, "->", answers, "|", [f[:3] + (str(f[3]),) for f in found])
+            print("ok  " if ok else "FAIL", name, "|", messages, "->", answers, "|", [f[:3] + (str(f[3]),) for f in found], "" if ok else trace)
     passed = sum(r[0] for r in results)
     print(f"{module.MODEL}: {passed}/{len(results)}, {calls} calls, about ${cost:.4f}")
     return passed == len(results)

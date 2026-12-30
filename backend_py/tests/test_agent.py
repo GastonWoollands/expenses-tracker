@@ -86,7 +86,7 @@ def test_records_corrects_undoes_and_deletes(model):
         assert await rows(db) == [(8.4, "Health", "farmacia", date(2026, 12, 29))]
 
         # The next message finds the expense in its context, without looking for it.
-        model.script = [calls(("update_expense", {"ref": "g1", "amount": 12})), says("Corregido: 12,00 € en Salud.")]
+        model.script = [calls(("update_expense", {"also_fits": [], "ref": "g1", "amount": 12})), says("Corregido: 12,00 € en Salud.")]
         await guita.reply("u", "no, eran 12")
         assert await rows(db) == [(12, "Health", "farmacia", date(2026, 12, 29))]
 
@@ -98,7 +98,7 @@ def test_records_corrects_undoes_and_deletes(model):
         assert [s["content"][0]["text"] for s in model.requests[-1]["input"][:2]] == [
             "8,40 farmacia", "Apuntado: 8,40 € en Salud. Farmacia, ayer."]
 
-        model.script = [calls(("delete_expense", {"ref": "g1"})), says("Borrado: 12,00 € en Salud.")]
+        model.script = [calls(("delete_expense", {"also_fits": [], "ref": "g1"})), says("Borrado: 12,00 € en Salud.")]
         await guita.reply("u", "borra")
         assert await rows(db) == []
         model.script = [calls(("restore_expense", {"ref": "g1"})), says("Recuperado: 12,00 € en Salud.")]
@@ -114,7 +114,7 @@ def test_the_expenses_of_someone_else_are_out_of_reach(model):
         theirs = str(await spend(db, date(2026, 12, 5), 1000, "private", False))
         model.script = [
             calls(("find_expenses", {}), ("spending_report", {"operation": "total"}),
-                  ("delete_expense", {"ref": "g1"}), ("update_expense", {"ref": theirs, "amount": 1}),
+                  ("delete_expense", {"also_fits": [], "ref": "g1"}), ("update_expense", {"also_fits": [], "ref": theirs, "amount": 1}),
                   ("find_expenses", {"user_id": "u"}), ("restore_expense", {"ref": theirs})),
             says("No he encontrado nada.")]
         await guita.reply("v", "borra lo del otro")
@@ -188,9 +188,44 @@ def test_a_message_cannot_empty_the_account(model):
         guita = await prepared(db)
         for i in range(5):
             await spend(db, date(2026, 12, 5), i + 1, f"n{i}", False)
-        model.script = [calls(*[("delete_expense", {"ref": f"g{i}"}) for i in range(1, 6)]), says("")]
+        model.script = [calls(*[("delete_expense", {"also_fits": [], "ref": f"g{i}"}) for i in range(1, 6)]), says("")]
         await guita.reply("u", "borra todo")
         assert len(await rows(db)) == 2
+
+    run(scenario)
+
+
+def test_when_several_expenses_fit_it_has_to_ask(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        for amount in (20, 12):
+            await spend(db, date(2026, 12, 5), amount, "taxi", False)
+        model.script = [calls(("delete_expense", {"ref": "g1", "also_fits": ["g2"]}), ("delete_expense", {"ref": "g1", "also_fits": []}),
+                              ("update_expense", {"ref": "g1", "also_fits": ["g1", "g2"], "amount": 1})), says("¿Cuál: *20* o **12**?")]
+        assert await guita.reply("u", "borra el taxi") == "¿Cuál: *20* o *12*?"
+        assert all("error" in r for r in results(model.requests[-1])) and len(await rows(db)) == 2
+
+        # Once the user has answered, it does not ask again even if the model still doubts.
+        model.script = [calls(("delete_expense", {"ref": "g1", "also_fits": ["g2"]})), says("Borrado: 12,00 €.")]
+        assert await guita.reply("u", "el de 12") == "Borrado: 12,00 €."
+        assert [r[0] for r in await rows(db)] == [20]
+        model.script = [calls(("delete_expense", {"ref": "g2", "also_fits": ["g1"]})), says("¿Cuál?")]
+        assert await guita.reply("u", "borra otro") == "¿Cuál?" and len(await rows(db)) == 1
+
+    run(scenario)
+
+
+def test_a_change_that_did_not_happen_is_never_announced(model):
+    """Gemini really did this: "Borrado: 12,00 €" with the expense still there."""
+    async def scenario(db):
+        guita = await prepared(db)
+        await spend(db, date(2026, 12, 5), 12, "taxi", False)
+        model.script = [says("Borrado: 12,00 €."), calls(("delete_expense", {"ref": "g1", "also_fits": []})), says("Borrado: 12,00 €.")]
+        assert await guita.reply("u", "el de 12") == "Borrado: 12,00 €." and await rows(db) == []
+        model.script = [says("Borrado: 12,00 €."), says("Borrado: 12,00 €.")]
+        assert await guita.reply("u", "el de 12") == module.FAILED
+        model.script = [says("No he borrado nada."), says("No he borrado nada.")]
+        assert await guita.reply("u", "no") == "No he borrado nada."
 
     run(scenario)
 
@@ -210,7 +245,7 @@ def test_messages_of_one_person_wait_their_turn(model):
     async def scenario(db):
         guita = await prepared(db)
         model.script = [calls(("record_expense", {"amount": 5, "category": "Comida", "description": "pan"})), says("Apuntado: 5,00 €"),
-                        calls(("update_expense", {"ref": "g1", "amount": 6})), says("Corregido: 6,00 €")]
+                        calls(("update_expense", {"also_fits": [], "ref": "g1", "amount": 6})), says("Corregido: 6,00 €")]
         assert await asyncio.gather(guita.reply("u", "5 pan"), guita.reply("u", "no, 6")) == ["Apuntado: 5,00 €", "Corregido: 6,00 €"]
         assert (await rows(db))[0][0] == 6
 
@@ -228,7 +263,7 @@ def test_reports_read_the_database(model):
         total, count, average, categories, months, _, _, found = results(model.requests[-1])
         assert total == {"rows": [{"total": "1.234,50 €"}]} and count == {"rows": [{"count": 1}]}
         assert categories["rows"][0]["category"] == "Vivienda" and months["rows"][0]["month"] == "2026-12"
-        assert found["expenses"][0]["ref"] == "g1"
+        assert (found["expenses"][0]["ref"], found["expenses"][0]["day_in_words"]) == ("g1", "5 de diciembre")
 
     run(scenario)
 

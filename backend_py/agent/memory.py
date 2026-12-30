@@ -23,10 +23,10 @@ class Memory:
             "SELECT payload FROM conversation_state WHERE user_id = $1 AND kind = $2 AND expires_at > NOW()",
             user_id, KIND,
         )
-        return json.loads(payload) if payload else {"turns": [], "changes": []}
+        return json.loads(payload) if payload else {"turns": [], "changes": [], "asked": []}
 
     async def save(self, user_id: str, memory: Dict[str, List[Any]]) -> None:
-        kept = {"turns": memory["turns"][-MAX_TURNS:], "changes": memory["changes"][-MAX_CHANGES:]}
+        kept = {"turns": memory["turns"][-MAX_TURNS:], "changes": memory["changes"][-MAX_CHANGES:], "asked": memory["asked"]}
         await self._neon.execute(
             "INSERT INTO conversation_state (user_id, kind, payload, expires_at) VALUES ($1, $2, $3::jsonb, NOW() + $4) "
             "ON CONFLICT (user_id) DO UPDATE SET kind = EXCLUDED.kind, payload = EXCLUDED.payload, "

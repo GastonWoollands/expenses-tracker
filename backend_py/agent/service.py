@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from collections import defaultdict
 from datetime import date
 from typing import Any, Dict, List, Optional
@@ -31,6 +32,14 @@ RECENT_EXPENSES = 5
 
 TOO_LONG = "Ese mensaje es demasiado largo. Escríbeme uno más corto."
 FAILED = "No he podido hacerlo y no he guardado nada. Vuelve a enviármelo en un momento."
+
+
+# How the answers announce a change. Checked against what the tools really did.
+ANNOUNCES_CHANGE = re.compile(r"\b(?:apuntad|corregid|borrad|eliminad|recuperad|restaurad|cambiad|modificad|actualizad|guardad|anotad)[oa]s?\b", re.IGNORECASE)
+NOTHING_CHANGED = (
+    "<check>Your answer announces a change, but no tool has changed anything for this message. "
+    "Call the tool now if the user asked for it; otherwise answer without announcing a change.</check>"
+)
 
 
 def _text(kind: str, text: str) -> Dict[str, Any]:
@@ -62,7 +71,7 @@ class ExpenseAgent:
 
     async def _reply(self, user_id: str, message: str, sent_on: Optional[date], voice: bool, can_write: bool) -> str:
         toolbox: Optional[Toolbox] = None
-        memory: Dict[str, List[Any]] = {"turns": [], "changes": []}
+        memory: Dict[str, List[Any]] = {"turns": [], "changes": [], "asked": []}
         answer = ""
         try:
             async with asyncio.timeout(MAX_SECONDS):
@@ -73,7 +82,8 @@ class ExpenseAgent:
                 expenses.neon = neon
                 memory = await Memory(neon).load(user_id)
                 toolbox = Toolbox(
-                    user_id, expenses, queries, await queries.category_names(user_id), today, sent_on or today, can_write
+                    user_id, expenses, queries, await queries.category_names(user_id), today, sent_on or today, can_write,
+                    asked=memory["asked"],
                 )
                 context = await self._context(user_id, toolbox, queries, memory["changes"], today)
                 answer = await self._run(toolbox, memory["turns"], context, message, voice, today, can_write)
@@ -84,6 +94,7 @@ class ExpenseAgent:
         if toolbox:
             memory["turns"].append({"user": message, "guita": answer})
             memory["changes"].extend(toolbox.changes)
+            memory["asked"] = toolbox.doubtful
             try:
                 await Memory(self._database()).save(user_id, memory)
             except Exception as e:
@@ -96,7 +107,7 @@ class ExpenseAgent:
         receipts = toolbox.receipts if toolbox else []
         if receipts and not (answer and all(r["amount"] in answer for r in receipts)):
             return "\n".join(r["text"] for r in receipts)
-        return answer or FAILED
+        return answer.replace("**", "*") or FAILED  # how WhatsApp writes bold
 
     async def _context(
         self, user_id: str, toolbox: Toolbox, queries: QueryExecutor, changes: List[Dict[str, Any]], today: date
@@ -112,9 +123,11 @@ class ExpenseAgent:
         recent_changes = []
         for change in changes:
             ref = toolbox.ref_for(change["id"])
-            shown = {"action": change["action"], "expense": {**change["expense"], "ref": ref}}
-            if "before" in change:
-                shown["before"] = {**change["before"], "ref": ref}
+            shown = {"action": change["action"]}
+            for moment in ("before", "expense"):
+                if moment in change:
+                    shown[moment] = {**change[moment], "ref": ref}
+                    shown[moment].pop("day_in_words")  # "hoy" was written on another day
             recent_changes.append(shown)
         context = {
             "latest_expenses_newest_first": [toolbox.view_row(row) for row in rows],
@@ -136,6 +149,7 @@ class ExpenseAgent:
             mode="" if can_write else f"{READ_ONLY}\n",
         )
 
+        checked = False
         for _ in range(MAX_STEPS):
             interaction = await get_gemini_client().aio.interactions.create(
                 model=MODEL,
@@ -149,7 +163,13 @@ class ExpenseAgent:
             steps += [step.model_dump() for step in interaction.steps]
             calls = [step for step in interaction.steps if step.type == "function_call"]
             if not calls:
-                return (interaction.output_text or "").strip()
+                answer = (interaction.output_text or "").strip()
+                if toolbox.receipts or not ANNOUNCES_CHANGE.search(answer):
+                    return answer
+                if checked:  # "no he borrado nada" is true; "Borrado: ..." is not
+                    return "" if ANNOUNCES_CHANGE.match(answer) else answer
+                checked = True
+                steps.append(_text("user_input", NOTHING_CHANGED))
             for call in calls:
                 result = await toolbox.call(call.name, call.arguments)
                 steps.append({

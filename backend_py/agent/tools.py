@@ -10,7 +10,7 @@ What the agent can do. The model chooses the tools; the limits live here, not in
 
 import logging
 from datetime import date, datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, Iterable, List, Literal, Optional, Set
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -73,6 +73,7 @@ class SpendingReport(Filters):
 class UpdateExpense(Args):
     """Correct an expense that is already written down. Send only what changes."""
     ref: str = Field(description='Reference of the expense, such as "g1"')
+    also_fits: List[str] = Field(description="Refs of other expenses the user could mean instead. Empty if the conversation makes it clear: they chose this one, mean the last one, or nothing else fits")
     amount: Optional[float] = Field(None, gt=0, le=1_000_000, description="In euros")
     category: Optional[str] = Field(None, description="The closest name in the list of categories")
     description: Optional[str] = Field(None, min_length=1, max_length=200)
@@ -82,6 +83,7 @@ class UpdateExpense(Args):
 class DeleteExpense(Args):
     """Remove an expense, only when the user asks for it to be removed."""
     ref: str = Field(description='Reference of the expense, such as "g1"')
+    also_fits: List[str] = Field(description="Refs of other expenses the user could mean instead. Empty if the conversation makes it clear: they chose this one, mean the last one, or nothing else fits")
 
 
 class RestoreExpense(Args):
@@ -121,7 +123,7 @@ class Toolbox:
     """The tools of one user during one message."""
 
     def __init__(self, user_id: str, expenses: Any, queries: Any, categories: List[str],
-                 today: date, sent_on: date, can_write: bool = True):
+                 today: date, sent_on: date, can_write: bool = True, asked: Iterable[str] = ()):
         self._user_id = user_id
         self._expenses = expenses
         self._queries = queries
@@ -131,6 +133,8 @@ class Toolbox:
         self._tools = {**READ_TOOLS, **WRITE_TOOLS} if can_write else READ_TOOLS
         self._refs: Dict[str, str] = {}
         self._deletes = 0
+        self._doubtful: Set[str] = set()
+        self._asked = set(asked)
         self.changes: List[Dict[str, Any]] = []  # what was really done, for the memory
         self.receipts: List[Dict[str, str]] = []  # the same, for the user
 
@@ -176,24 +180,44 @@ class Toolbox:
             raise ToolError(f"There is no expense {ref}. Use find_expenses to get its ref")
         return self._refs[ref]
 
+    def _only(self, args: Any) -> str:
+        """The expense to touch, unless the model itself sees that it could be another one."""
+        expense_id = self._id(args.ref)
+        if expense_id in self._asked:  # the user has just answered which one
+            return expense_id
+        doubtful = {ref for ref in args.also_fits if ref != args.ref}
+        if doubtful:
+            self._doubtful |= doubtful | {args.ref}
+        if args.ref in self._doubtful:  # until the user answers, in another message
+            raise ToolError("Nothing was changed: several expenses fit. Show them to the user and ask which one")
+        return expense_id
+
+    @property
+    def doubtful(self) -> List[str]:
+        """Expenses the user has to choose from. To be passed as `asked` with their next message."""
+        return [self._refs[ref] for ref in self._doubtful if ref in self._refs]
+
     def _category(self, name: str) -> str:
         found = self._categories.get(name.strip().lower())
         if not found:
             raise ToolError(f"There is no category {name}. The categories are: {', '.join(self.category_names)}")
         return found
 
+    def _day(self, day: date) -> Dict[str, str]:
+        return {"day": day.isoformat(), "day_in_words": format_day(day, self._today)}
+
     def view(self, expense: Expense) -> Dict[str, Any]:
         return {
             "ref": self.ref_for(expense.id), "amount": format_amount(expense.amount, expense.currency),
             "category": format_category(expense.category), "description": expense.description,
-            "day": expense.date.date().isoformat(),
+            **self._day(expense.date.date()),
         }
 
     def view_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "ref": self.ref_for(row["id"]), "amount": format_amount(row["amount"], row["currency"]),
             "category": format_category(row["category"]), "description": row["description"],
-            "day": row["occurred_at"].date().isoformat(),
+            **self._day(row["occurred_at"].date()),
         }
 
     def _done(self, action: str, verb: str, expense: Expense, before: Optional[Expense] = None) -> Dict[str, Any]:
@@ -204,7 +228,7 @@ class Toolbox:
             "amount": amount,
             "text": f"{verb}: {amount} en {format_category(expense.category)}. {text[:1].upper()}{text[1:]}, {day}.",
         })
-        change = {"action": action, "expense": self.view(expense)}
+        change: Dict[str, Any] = {"action": action, "expense": self.view(expense)}
         if before:
             change["before"] = self.view(before)
         self.changes.append({**change, "id": str(expense.id)})
@@ -224,9 +248,9 @@ class Toolbox:
         return self._done("recorded", "Apuntado", expense)
 
     async def _update_expense(self, args: UpdateExpense) -> Dict[str, Any]:
-        if not args.model_dump(exclude_none=True, exclude={"ref"}):
+        if not args.model_dump(exclude_none=True, exclude={"ref", "also_fits"}):
             raise ToolError("Nothing to change was given")
-        expense_id = self._id(args.ref)
+        expense_id = self._only(args)
         before = await self._expenses.get_expense(expense_id, self._user_id)
         updated = before and await self._expenses.update_expense(
             expense_id,
@@ -243,7 +267,7 @@ class Toolbox:
     async def _delete_expense(self, args: DeleteExpense) -> Dict[str, Any]:
         if self._deletes >= MAX_DELETES:
             raise ToolError(f"At most {MAX_DELETES} expenses can be deleted per message. For more, the user has the web")
-        expense_id = self._id(args.ref)
+        expense_id = self._only(args)
         expense = await self._expenses.get_expense(expense_id, self._user_id)
         if not expense or not await self._expenses.delete_expense(expense_id, self._user_id):
             raise ToolError(f"The expense {args.ref} no longer exists")
