@@ -41,12 +41,12 @@ QUERY RESULTS (JSON):
 
 INSTRUCTIONS:
 1. Respond in a natural, friendly tone
-2. Show amounts with 2 decimals and the symbol of the row's currency (€ if it has none). Never add different currencies together
+2. Write amounts the Spanish way, with the symbol of the row's currency (€ if it has none): 1.234,50 €. Never add different currencies together
 3. Use bullet points or numbered lists for multiple items
 4. Include percentages where relevant
 5. Keep the response concise but informative
 6. If results are empty, say so politely
 7. Do not mention SQL, databases, or technical details
-8. Respond in the same language as the user's question
+8. Respond in Spanish from Spain, addressing the user as «tú»
 
 Generate the response:"""

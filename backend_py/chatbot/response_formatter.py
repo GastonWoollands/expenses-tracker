@@ -10,20 +10,17 @@ from decimal import Decimal
 
 from google.genai import types
 
-from config.settings import DEFAULT_CURRENCY
 from utils.gemini import get_gemini_client
+from utils.spanish import format_amount, format_category
 
 from .config import RESPONSE_FORMAT_PROMPT, LLM_MODEL
 
 logger = logging.getLogger(__name__)
 
-SYMBOLS = {"EUR": "€", "USD": "$", "GBP": "£"}
-
-
-def format_amount(value: Any, currency: Optional[str] = None) -> str:
-    currency = currency or DEFAULT_CURRENCY
-    symbol = SYMBOLS.get(currency)
-    return f"{symbol}{float(value):,.2f}" if symbol else f"{float(value):,.2f} {currency}"
+LABELS = {
+    "occurred_at": "Fecha", "month": "Mes", "category": "Categoría", "description": "Descripción", "amount": "Importe",
+    "currency": "Moneda", "total": "Total", "count": "Gastos", "budget": "Presupuesto", "spent": "Gastado",
+}
 
 
 class ResponseFormatter:
@@ -45,8 +42,9 @@ class ResponseFormatter:
             Natural language response
         """
         if not results:
-            return self._empty_response(question)
+            return "No he encontrado nada que coincida con eso."
 
+        results = [{**r, "category": format_category(r["category"])} if "category" in r else r for r in results]
         figure = self._format_figure(results)
         if figure:
             return figure
@@ -70,7 +68,7 @@ class ResponseFormatter:
                 return self._fallback_format(results, question)
 
             if len(results) > 20:
-                formatted += f"\n\n(Showing first 20 of {len(results)} results)"
+                formatted += f"\n\n(Los 20 primeros de {len(results)})"
 
             return formatted
 
@@ -78,38 +76,26 @@ class ResponseFormatter:
             logger.error(f"Error formatting response with LLM: {e}")
             return self._fallback_format(results, question)
 
-    def _empty_response(self, question: str) -> str:
-        """Generate response for empty results."""
-        question_lower = question.lower()
-
-        if any(word in question_lower for word in ["how much", "cuánto", "total"]):
-            return "You haven't recorded any expenses matching that criteria yet."
-
-        if any(word in question_lower for word in ["show", "list", "muestra"]):
-            return "No expenses found matching your request."
-
-        return "I couldn't find any data matching your question."
-
     def _format_figure(self, results: List[Dict[str, Any]]) -> Optional[str]:
         """Format a plain figure (one row per currency) without calling the LLM."""
         fields = set(results[0]) - {"currency"}
         if fields == {"count"}:
-            return f"{results[0]['count']} transactions"
+            n = results[0]["count"]
+            return f"{n} movimiento" if n == 1 else f"{n} movimientos"
         for field in ("total", "average", "monthly_income"):
             if fields == {field}:
                 text = " + ".join(format_amount(r[field], r.get("currency")) for r in results)
-                return f"{text} on average" if field == "average" else text
+                return f"{text} de media" if field == "average" else text
         return None
 
     def _fallback_format(self, results: List[Dict[str, Any]], question: str) -> str:
         """Simple fallback formatting without LLM."""
         if len(results) == 1:
-            items = []
-            for key, value in results[0].items():
-                if value is not None:
-                    formatted_value = self._format_value(value, results[0].get("currency"))
-                    items.append(f"**{key}**: {formatted_value}")
-            return "\n".join(items)
+            return "\n".join(
+                f"{LABELS[key]}: {self._format_value(value, results[0].get('currency'))}"
+                for key, value in results[0].items()
+                if value is not None and key in LABELS and key != "currency"
+            )
 
         lines = []
         for i, row in enumerate(results[:10], 1):
@@ -121,14 +107,14 @@ class ResponseFormatter:
                 lines.append(f"{i}. {' | '.join(parts)}")
 
         if len(results) > 10:
-            lines.append(f"\n... and {len(results) - 10} more")
+            lines.append(f"\n… y {len(results) - 10} más")
 
-        return "\n".join(lines) if lines else "No data to display."
+        return "\n".join(lines) if lines else "No he encontrado nada."
 
     def _format_value(self, value: Any, currency: Optional[str] = None) -> str:
         """Format a single value for display."""
         if isinstance(value, (datetime, date)):
-            return value.strftime("%Y-%m-%d")
+            return value.strftime("%d/%m/%Y")
         if isinstance(value, Decimal):
             return format_amount(value, currency)
         if isinstance(value, float):

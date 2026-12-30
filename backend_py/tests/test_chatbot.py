@@ -34,10 +34,10 @@ def test_unknown_category_is_reported_not_dropped(monkeypatch):
 
 
 @pytest.mark.parametrize("rows, expected", [
-    ([{"currency": "EUR", "total": Decimal("1234.5")}], "€1,234.50"),
-    ([{"currency": "EUR", "total": 10}, {"currency": "USD", "total": 5}], "€10.00 + $5.00"),
-    ([{"count": 7}], "7 transactions"),
-    ([{"monthly_income": 2000, "currency": "ARS"}], "2,000.00 ARS"),
+    ([{"currency": "EUR", "total": Decimal("1234.5")}], "1.234,50 €"),
+    ([{"currency": "EUR", "total": 10}, {"currency": "USD", "total": 5}], "10,00 € + 5,00 $"),
+    ([{"count": 7}], "7 movimientos"),
+    ([{"monthly_income": 2000, "currency": "ARS"}], "2.000,00 ARS"),
 ])
 def test_plain_figures_do_not_call_the_model(monkeypatch, rows, expected):
     def forbidden():
@@ -45,6 +45,17 @@ def test_plain_figures_do_not_call_the_model(monkeypatch, rows, expected):
 
     monkeypatch.setattr(response_formatter, "get_gemini_client", forbidden)
     assert asyncio.run(ResponseFormatter().format(rows, "q")) == expected
+
+
+def test_answer_without_the_model_is_readable_and_in_spanish(monkeypatch):
+    def down():
+        raise RuntimeError("Gemini is down")
+
+    monkeypatch.setattr(response_formatter, "get_gemini_client", down)
+    rows = [{"category": "Health", "currency": "EUR", "total": Decimal("8.4"), "count": 1}]
+    assert asyncio.run(ResponseFormatter().format(rows, "q")) == "Categoría: Salud\nTotal: 8,40 €\nGastos: 1"
+    rows.append({"category": "Mascotas", "currency": "EUR", "total": Decimal("5"), "count": 2})
+    assert asyncio.run(ResponseFormatter().format(rows, "q")) == "1. Salud | 8,40 € | 1\n2. Mascotas | 5,00 € | 2"
 
 
 def test_temporary_gemini_error_is_retried():
