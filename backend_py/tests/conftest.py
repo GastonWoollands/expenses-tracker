@@ -5,7 +5,6 @@ Isolates the suite from production: no .env, no real credentials, no network.
 import os
 import socket
 import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -21,11 +20,6 @@ os.environ["APP_TIMEZONE"] = "Europe/Madrid"
 import dotenv  # noqa: E402
 
 dotenv.load_dotenv = lambda *args, **kwargs: False
-
-# Whisper pulls in torch; nothing here transcribes audio.
-whisper_stub = types.ModuleType("whisper")
-whisper_stub.Whisper = object
-sys.modules["whisper"] = whisper_stub
 
 
 @pytest.fixture(autouse=True)

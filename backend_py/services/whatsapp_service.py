@@ -90,22 +90,6 @@ class WhatsAppService:
             logger.error("Error looking up user by phone: %s", e)
             return None
 
-    async def transcribe_audio(
-        self, audio_bytes: bytes, file_extension: str = ".ogg"
-    ) -> TranscriptionResult:
-        try:
-            result = await asyncio.to_thread(
-                transcribe_audio_bytes,
-                audio_bytes,
-                file_extension=file_extension,
-            )
-            if not result.text.strip():
-                raise ValueError("Empty transcription result")
-            return result
-        except Exception as e:
-            logger.error("Error transcribing audio: %s", e)
-            raise
-
     async def classify_expense(self, text: str, today: date) -> Dict[str, Any]:
         try:
             # The SDK call is synchronous: keep it off the event loop.
@@ -218,15 +202,7 @@ class WhatsAppService:
             await self.send_whatsapp_reply(from_number, "Transcribing audio...")
             audio_bytes = await self.client.download_media(media_id)
 
-            mime_type = audio_obj.get("mime_type", "").lower()
-            if "mp3" in mime_type:
-                file_extension = ".mp3"
-            elif "wav" in mime_type:
-                file_extension = ".wav"
-            else:
-                file_extension = ".ogg"
-
-            transcription = await self.transcribe_audio(audio_bytes, file_extension)
+            transcription = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes)
             normalized_text = await asyncio.to_thread(
                 normalize_expense_transcription, transcription.text
             )
