@@ -1,7 +1,7 @@
 """
 Typed description of a question about expenses.
 
-The LLM fills in this form; it never writes SQL. `build_query` turns it into a
+The model fills in this form; it never writes SQL. `build_query` turns it into a
 parameterized query that is always bound to the authenticated user.
 """
 
@@ -16,12 +16,12 @@ MAX_ROWS = 100
 
 Operation = Literal[
     "total", "count", "average", "list", "by_category", "by_month",
-    "budget_status", "monthly_income", "unsupported",
+    "budget_status", "monthly_income",
 ]
 
 
 class UnsupportedQuestion(ValueError):
-    """The question cannot be answered. The message is shown to the user."""
+    """The question cannot be answered. The message is for the model."""
 
 
 class QuerySpec(BaseModel):
@@ -58,7 +58,7 @@ def _budget_month(spec: QuerySpec, today: date) -> Tuple[date, date]:
     first = (spec.date_from or spec.date_to or today).replace(day=1)
     following = (first + timedelta(days=32)).replace(day=1)
     if spec.date_to and not first <= spec.date_to < following:
-        raise UnsupportedQuestion("Solo puedo mirar los presupuestos de un mes cada vez.")
+        raise UnsupportedQuestion("Budgets can only be read one month at a time.")
     return first, following
 
 
@@ -66,11 +66,6 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
     """Return (sql, args). `$1` is always the user id."""
     if not user_id:
         raise ValueError("user_id is required")
-    if spec.operation == "unsupported":
-        raise UnsupportedQuestion(
-            "Solo sé responder sobre tus gastos, ingresos y presupuestos. "
-            "¿Me lo preguntas de otra forma?"
-        )
 
     args = _Args([user_id])
 
@@ -128,7 +123,7 @@ def build_query(spec: QuerySpec, user_id: str, today: date) -> Tuple[str, List[A
     if spec.operation == "list":
         column = "t.amount" if spec.order_by == "amount" else "t.occurred_at"
         sql = (
-            "SELECT t.occurred_at, t.amount, t.currency, t.description, c.name AS category "
+            "SELECT t.id, t.occurred_at, t.amount, t.currency, t.description, c.name AS category "
             f"{source} ORDER BY {column} {direction}, t.created_at {direction} LIMIT {limit}"
         )
     elif spec.operation == "by_category":

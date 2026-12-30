@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlparse
 import asyncpg
 import pytest
 
-from chatbot.query_spec import QuerySpec, build_query
+from agent.query_spec import QuerySpec, build_query
 from models.expense import ExpenseUpdate
 from services.access_service import AccessService
 from services.budget_service import BudgetService
@@ -351,29 +351,5 @@ def test_whatsapp_number_belongs_to_whoever_sends_the_code_from_it():
         code, _ = await access.create_link_code("u")
         await access.revoke("a@example.com")
         assert await access.link_phone(code, "34611111111") is None
-
-    run(scenario)
-
-
-def test_last_recorded_expense_is_recent_own_and_typed_by_the_person():
-    async def scenario(db):
-        expenses = service(ExpenseService, db)
-        assert await expenses.get_last_recorded("u") is None
-        old = await spend(db, date(2026, 12, 5), 1, "old", False)
-        await db.execute("UPDATE transactions SET created_at = NOW() - INTERVAL '2 days' WHERE id = $1", old)
-        assert await expenses.get_last_recorded("u") is None
-
-        first = await spend(db, date(2026, 12, 5), 2, "first", False)
-        await db.execute("UPDATE transactions SET created_at = NOW() - INTERVAL '1 hour' WHERE id = $1", first)
-        last = await spend(db, date(2026, 12, 1), 3, "last", False)
-        await db.execute("UPDATE transactions SET created_at = NOW() - INTERVAL '1 minute' WHERE id = $1", last)
-        rent = await spend(db, date(2026, 12, 5), 900, "rent")
-        await db.execute("UPDATE transactions SET recurring_id = $2 WHERE id = $1", rent, await template(db))
-
-        found = await expenses.get_last_recorded("u")
-        assert (found.id, found.category) == (str(last), "Housing")
-        assert await expenses.get_last_recorded("v") is None
-        await expenses.delete_expense(found.id, "u")
-        assert (await expenses.get_last_recorded("u")).id == str(first)
 
     run(scenario)

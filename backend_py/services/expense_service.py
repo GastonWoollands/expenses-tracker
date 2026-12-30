@@ -127,21 +127,6 @@ class ExpenseService:
         
         return [self._map_to_expense(dict(row), row.get("category_name", "Uncategorized")) for row in results]
     
-    async def get_last_recorded(self, user_id: str) -> Optional[Expense]:
-        """The expense they wrote down last, if it was in the last day. Not the recurring ones."""
-        row = await self.neon.fetchrow(
-            """
-            SELECT t.*, c.name AS category_name
-            FROM active_transactions t
-            LEFT JOIN categories c ON t.category_id = c.id
-            WHERE t.user_id = $1 AND t.type = 'expense' AND t.recurring_id IS NULL
-                AND t.created_at > NOW() - INTERVAL '1 day'
-            ORDER BY t.created_at DESC LIMIT 1
-            """,
-            user_id,
-        )
-        return self._map_to_expense(dict(row), row["category_name"] or "Uncategorized") if row else None
-
     async def update_expense(self, expense_id: str, expense_data: ExpenseUpdate, user_id: str) -> Optional[Expense]:
         """Update an expense"""
         updates = []
@@ -922,10 +907,10 @@ class ExpenseService:
         return Expense(
             id=str(data["id"]),
             user_id=data["user_id"],
-            category=category_name,
+            category=category_name or "Uncategorized",
             category_id=str(data.get("category_id", "")),
             amount=float(data["amount"]),
-            description=data.get("description", ""),
+            description=data.get("description") or "Sin descripción",
             date=data.get("occurred_at") or data.get("created_at"),
             currency=data.get("currency", "EUR"),  # Default to EUR if not specified
             is_fixed=bool(data.get("is_fixed", False)),  # Get from database, default to False

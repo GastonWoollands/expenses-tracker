@@ -2,7 +2,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
-from chatbot.query_executor import QueryExecutor
+from agent.query_executor import QueryExecutor
 
 
 def test_queries_run_inside_a_read_only_transaction():

@@ -1,0 +1,403 @@
+"""
+The agent on a real database, with a scripted model: what it may do, never what it would decide.
+Its decisions are measured with the real model in evals/agent.py.
+"""
+
+import asyncio
+import json
+from datetime import date, datetime
+from types import SimpleNamespace
+
+import httpx2
+import pytest
+from google import genai
+from google.genai import types
+
+from agent import service as module
+from agent.service import ExpenseAgent
+from tests.test_database import run, spend
+from utils.gemini import HTTP_OPTIONS
+
+TODAY = date(2026, 12, 30)
+
+
+class Step(SimpleNamespace):
+    def model_dump(self):
+        return dict(vars(self))
+
+
+def says(text="", announces_change=False, asks=()):
+    answer = json.dumps({"message": text, "announces_change": announces_change, "asks_to_choose": list(asks)})
+    return SimpleNamespace(steps=[Step(type="model_output", text=answer)], output_text=answer)
+
+
+def calls(*tools):
+    steps = [Step(type="thought", signature="s")]
+    steps += [Step(type="function_call", id=f"c{i}", name=name, arguments=args) for i, (name, args) in enumerate(tools)]
+    return SimpleNamespace(steps=steps, output_text=None)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """Answers with the script, in order, and keeps what it was sent."""
+    fake = SimpleNamespace(script=[], requests=[])
+
+    async def create(**request):
+        fake.requests.append({**request, "input": list(request["input"])})
+        answer = fake.script.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    client = SimpleNamespace(aio=SimpleNamespace(interactions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(module, "get_gemini_client", lambda: client)
+    monkeypatch.setattr(module, "local_now", lambda: datetime(2026, 12, 30, 12))
+    return fake
+
+
+def results(request):
+    return [json.loads(s["result"][0]["text"]) for s in request["input"] if s["type"] == "function_result"]
+
+
+def agent(db):
+    async def pool():
+        return db.pool
+
+    db.get_read_only_pool = pool
+    return ExpenseAgent(db)
+
+
+async def prepared(db):
+    await db.execute("INSERT INTO categories (user_id, name, type) VALUES (NULL, 'Health', 'expense'), (NULL, 'Food', 'expense')")
+    return agent(db)
+
+
+async def rows(db, user="u"):
+    return [(float(r["amount"]), r["name"], r["description"], r["occurred_at"].date()) for r in await db.fetch(
+        "SELECT t.amount, c.name, t.description, t.occurred_at FROM active_transactions t "
+        "JOIN categories c ON c.id = t.category_id WHERE t.user_id = $1 ORDER BY t.created_at", user)]
+
+
+def test_records_corrects_undoes_and_deletes(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "Salud", "description": "farmacia"})),
+                        says()]
+        assert await guita.reply("u", "8,40 farmacia", date(2026, 12, 29)) == "Apuntado: 8,40 € en Salud. Farmacia, ayer."
+        assert await rows(db) == [(8.4, "Health", "farmacia", date(2026, 12, 29))]
+
+        # The next message finds the expense in its context, without looking for it.
+        model.script = [calls(("update_expense", {"also_fits": [], "ref": "g1", "amount": 12})), says()]
+        await guita.reply("u", "no, eran 12")
+        assert await rows(db) == [(12, "Health", "farmacia", date(2026, 12, 29))]
+
+        model.script = [says("Hecho")]
+        await guita.reply("u", "deshazlo")
+        context = model.requests[-1]["input"][-1]["content"][0]["text"]
+        change = json.loads(context.split("<context>")[1].split("</context>")[0])["changes_in_this_conversation_oldest_first"][-1]
+        assert (change["action"], change["before"]["ref"], change["before"]["amount"]) == ("updated", "g1", "8,40 €")
+        first = model.requests[-1]["input"][0]["content"][0]["text"]
+        assert "<written_on>2026-12-29<" in first and "8,40 farmacia" in first and "Apuntado: 8,40 €" in first
+
+        model.script = [calls(("delete_expense", {"also_fits": [], "ref": "g1"})), says()]
+        await guita.reply("u", "borra")
+        assert await rows(db) == []
+        model.script = [calls(("restore_expense", {"ref": "g1"})), says()]
+        await guita.reply("u", "recupéralo")
+        assert len(await rows(db)) == 1
+
+    run(scenario)
+
+
+def test_the_expenses_of_someone_else_are_out_of_reach(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        theirs = str(await spend(db, date(2026, 12, 5), 1000, "private", False))
+        model.script = [
+            calls(("find_expenses", {}), ("spending_report", {"operation": "total"}),
+                  ("delete_expense", {"also_fits": [], "ref": "g1"}), ("update_expense", {"also_fits": [], "ref": theirs, "amount": 1}),
+                  ("find_expenses", {"user_id": "u"}), ("restore_expense", {"ref": theirs})),
+            says("No he encontrado nada.")]
+        await guita.reply("v", "borra lo del otro")
+        seen = str(model.requests)
+        assert "private" not in seen and theirs not in seen.replace(f"'ref': '{theirs}'", "").replace(f"no expense {theirs}", "")
+        found, total, *rejected = results(model.requests[-1])
+        assert found["expenses"] == [] and total["rows"] in ([], [{"total": None}])
+        assert all("error" in r for r in rejected)
+        assert (await rows(db))[0][0] == 1000
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("arguments", [
+    {"amount": 0, "category": "Salud", "description": "x"}, {"amount": -5, "category": "Salud", "description": "x"},
+    {"amount": 5, "category": "Inventada", "description": "x"}, {"category": "Salud", "description": "x"},
+    {"amount": 5, "category": "Salud", "description": "x", "user_id": "v"},
+    {"amount": 1, "category": "Salud", "description": "x", "amount_said": ""},
+    {"amount": 1, "category": "Salud", "description": "x", "amount_said": "1,00"},  # Gemini made up 1 € for "compré pan"
+])
+def test_wrong_arguments_go_back_to_the_model_and_nothing_is_saved(model, arguments):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(("record_expense", {"amount_said": "farmacia", **arguments})), says("¿Cuánto fue?")]
+        assert await guita.reply("u", "farmacia") == "¿Cuánto fue?"
+        result = model.requests[-1]["input"][-1]
+        assert result["is_error"] and result["call_id"] == "c0" and await rows(db) == []
+
+    run(scenario)
+
+
+def test_every_call_is_answered_and_the_reasoning_returned(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"}),
+                              ("record_expense", {"amount_said": "3", "amount": 3, "category": "Comida", "description": "café"})),
+                        says()]
+        await guita.reply("u", "5 pan y 3 café")
+        sent = model.requests[-1]
+        assert [s["type"] for s in sent["input"]] == [
+            "user_input", "thought", "function_call", "function_call", "function_result", "function_result"]
+        assert sent["store"] is False and len(await rows(db)) == 2
+
+    run(scenario)
+
+
+RECEIPT = "Apuntado: 8,40 € en Salud. Farmacia, hoy."
+RECORD = ("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "Salud", "description": "farmacia"})
+
+
+@pytest.mark.parametrize("ending, told", [
+    ([RuntimeError("Gemini is down")], f"{RECEIPT}\n{module.UNFINISHED}"),
+    ([says()], RECEIPT),
+    ([says("Llevas 8,40 € este mes.")], f"{RECEIPT}\nLlevas 8,40 € este mes."),
+    ([says("Apuntado: 80,00 € en Salud.", True), says()], RECEIPT),
+    ([says("Apuntado: 80,00 € en Salud.", True)] * 2, RECEIPT),
+])
+def test_the_changes_are_told_as_they_are_in_the_database(model, ending, told):
+    """Asking to send it again would write it down twice."""
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(RECORD), *ending]
+        assert await guita.reply("u", "8,40 farmacia") == told
+
+    run(scenario)
+
+
+def test_what_was_not_done_is_said(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        for i in range(5):
+            await spend(db, date(2026, 12, 5), i + 1, f"n{i}", False)
+        delete = calls(*[("delete_expense", {"also_fits": [], "ref": f"g{i}"}) for i in range(1, 6)])
+        model.script = [delete, says("Borrados los cinco.", True), says("Solo puedo borrar tres por mensaje.")]
+        told = (await guita.reply("u", "borra los cinco")).split("\n")
+        assert [t[:7] for t in told] == ["Borrado"] * 3 + ["Solo pu"]
+        # It is also asked to explain when it says nothing.
+        model.script = [calls(RECORD, ("record_expense", {"amount_said": "5", "amount": 5, "category": "Nada", "description": "x"})), says(), says("¿En qué categoría?")]
+        assert await guita.reply("u", "8,40 farmacia y 5 x") == f"{RECEIPT}\n¿En qué categoría?"
+
+    run(scenario)
+
+
+def test_a_change_that_ran_out_of_time_is_finished_and_told(model, monkeypatch):
+    async def scenario(db):
+        guita = await prepared(db)
+        create = module.ExpenseService.create_expense
+
+        async def slow(self, *args):
+            limits[0].reschedule(0)  # time runs out right now
+            await asyncio.sleep(0)
+            return await create(self, *args)
+
+        async def broken(self, *args):
+            await create(self, *args)
+            raise ConnectionError("lost after saving")
+
+        limits, timeout = [], asyncio.timeout
+        monkeypatch.setattr(module.asyncio, "timeout", lambda seconds: limits.append(timeout(seconds)) or limits[-1])
+        monkeypatch.setattr(module.ExpenseService, "create_expense", slow)
+        model.script = [calls(RECORD)]
+        assert await guita.reply("u", "8,40 farmacia") == f"{RECEIPT}\n{module.UNFINISHED}"
+        monkeypatch.setattr(module.ExpenseService, "create_expense", broken)
+        model.script = [calls(RECORD)]
+        assert await guita.reply("u", "8,40 farmacia") == module.UNCERTAIN
+        assert len(await rows(db)) == 2
+
+    run(scenario)
+
+
+def test_the_day_is_the_one_when_the_message_was_written(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(RECORD), says()]
+        await guita.reply("u", "ayer 8,40 farmacia", date(2026, 12, 29))
+        assert "Today is 2026-12-29 (Tuesday)" in model.requests[0]["system_instruction"]
+
+    run(scenario)
+
+
+def test_the_conversation_is_forgotten_after_a_day(model, monkeypatch):
+    async def scenario(db):
+        guita = await prepared(db)
+        for day, hour in ((28, 9), (29, 8), (30, 7)):  # each message renews the row
+            monkeypatch.setattr(module, "local_now", lambda: datetime(2026, 12, day, hour))
+            model.script = [says("ok")]
+            await guita.reply("u", f"mensaje {day}")
+        sent = str(model.requests[-1]["input"])
+        assert "mensaje 28" not in sent and "mensaje 29" in sent
+
+    run(scenario)
+
+
+def test_expenses_without_category_and_repeated_names(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        own = await db.fetchval("INSERT INTO categories (user_id, name, type) VALUES ('u', 'Comida', 'expense') RETURNING id")
+        food = await db.fetchval("SELECT id FROM categories WHERE name = 'Food'")
+        ids = [await spend(db, date(2026, 12, 5), amount, "x", False) for amount in (5, 7, 9)]
+        for expense_id, category in zip(ids, (own, food, None)):
+            await db.execute("UPDATE transactions SET category_id = $1 WHERE id = $2", category, expense_id)
+        await db.execute("UPDATE transactions SET description = NULL WHERE id = $1", ids[2])
+        model.script = [calls(("spending_report", {"operation": "total", "categories": ["Comida"]})), says("12")]
+        await guita.reply("u", "comida")
+        assert results(model.requests[-1]) == [{"rows": [{"total": "12,00 €"}]}]
+        model.script = [calls(("restore_expense", {"ref": "g1"}), ("delete_expense", {"ref": "g1", "also_fits": []})), says("ya", False)]
+        assert (await guita.reply("u", "bórralo")).startswith("Borrado: 9,00 € en Sin categoría. Sin descripción")
+        assert "error" in results(model.requests[-1])[0]  # it was not deleted, so there was nothing to restore
+
+    run(scenario)
+
+
+def test_failures_say_that_nothing_was_saved(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [RuntimeError("Gemini is down")]
+        assert await guita.reply("u", "8,40 farmacia") == module.FAILED
+        model.script = [calls(("find_expenses", {}))] * 20
+        assert await guita.reply("u", "cuánto") == module.FAILED
+        assert len(model.requests) == 1 + module.MAX_STEPS
+        assert await guita.reply("u", "a" * 1001) == module.TOO_LONG
+
+    run(scenario)
+
+
+def test_a_message_cannot_empty_the_account(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        for i in range(5):
+            await spend(db, date(2026, 12, 5), i + 1, f"n{i}", False)
+        model.script = [calls(*[("delete_expense", {"also_fits": [], "ref": f"g{i}"}) for i in range(1, 6)]), says()]
+        await guita.reply("u", "borra todo")
+        assert len(await rows(db)) == 2
+
+    run(scenario)
+
+
+def test_when_several_expenses_fit_it_has_to_ask(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        for amount in (20, 12):
+            await spend(db, date(2026, 12, 5), amount, "taxi", False)
+        model.script = [calls(("delete_expense", {"ref": "g1", "also_fits": ["g2"]}), ("delete_expense", {"ref": "g1", "also_fits": []}),
+                              ("update_expense", {"ref": "g1", "also_fits": ["g1", "g2"], "amount": 1})), says("¿Cuál: *20* o **12**?")]
+        assert await guita.reply("u", "borra el taxi") == "¿Cuál: *20* o *12*?"
+        assert all("error" in r for r in results(model.requests[-1])) and len(await rows(db)) == 2
+
+        # A failure or a question on the web in between does not lose what was asked.
+        model.script = [RuntimeError("Gemini is down")]
+        await guita.reply("u", "el de 12")
+        model.script = [says("20 €")]
+        await guita.reply("u", "cuánto llevo", can_write=False)
+
+        # An answer that chooses none changes nothing. One that does, is not asked again.
+        doubts, chosen = [calls(("delete_expense", {"ref": "g1", "also_fits": other})) for other in (["g2"], [])]
+        model.script = [doubts, says("¿Cuál?", asks=["g1", "g2"])]
+        assert (await guita.reply("u", "sí, el taxi")).startswith("¿Cuál?\n- 12,00 €") and len(await rows(db)) == 2
+        model.script = [doubts, chosen, says()]
+        assert await guita.reply("u", "el de 12") == "Borrado: 12,00 € en Vivienda. Taxi, 5 de diciembre."
+        assert [r[0] for r in await rows(db)] == [20]
+
+    run(scenario)
+
+
+def test_a_question_asked_without_trying_is_remembered_too(model):
+    """Gemini really did this: it asked which one, and asked again after the answer."""
+    async def scenario(db):
+        guita = await prepared(db)
+        for amount in (20, 12):
+            await spend(db, date(2026, 12, 5), amount, "taxi", False)
+        model.script = [says("¿Cuál?", asks=["g1", "g2", "g99"])]
+        assert await guita.reply("u", "borra el taxi") == (
+            "¿Cuál?\n- 12,00 € en Vivienda. Taxi, 5 de diciembre\n- 20,00 € en Vivienda. Taxi, 5 de diciembre")
+        model.script = [says("ok")]
+        await guita.reply("u", "el de 12")
+        context = json.loads(model.requests[-1]["input"][-1]["content"][0]["text"].split("<context>")[1].split("</context>")[0])
+        assert {e["amount"] for e in context["you_asked_the_user_to_choose_between"]} == {"20,00 €", "12,00 €"}
+
+    run(scenario)
+
+
+def test_a_change_that_did_not_happen_is_never_announced(model):
+    """Gemini really did this: "Borrado: 12,00 €" with the expense still there."""
+    async def scenario(db):
+        guita = await prepared(db)
+        await spend(db, date(2026, 12, 5), 12, "taxi", False)
+        claim = says("Borrado: 12,00 €.", True)
+        model.script = [claim, claim]
+        assert await guita.reply("u", "bórralo") == module.FAILED
+        model.script = [claim, calls(("delete_expense", {"ref": "g1", "also_fits": []})), says()]
+        assert (await guita.reply("u", "bórralo")).startswith("Borrado: 12,00 €") and await rows(db) == []
+        model.script = [says("No he borrado nada.")]
+        assert await guita.reply("u", "no") == "No he borrado nada."
+
+    run(scenario)
+
+
+def test_the_web_chat_only_reads(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"})), says("Aquí no puedo.")]
+        await guita.reply("u", "5 pan", can_write=False)
+        assert {t["name"] for t in model.requests[0]["tools"]} == {"find_expenses", "spending_report"}
+        assert await rows(db) == []
+
+    run(scenario)
+
+
+def test_messages_of_one_person_wait_their_turn(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        model.script = [calls(("record_expense", {"amount_said": "5", "amount": 5, "category": "Comida", "description": "pan"})), says(),
+                        calls(("update_expense", {"also_fits": [], "ref": "g1", "amount": 6})), says()]
+        assert await asyncio.gather(guita.reply("u", "5 pan"), guita.reply("u", "no, 6")) == [
+            "Apuntado: 5,00 € en Comida. Pan, hoy.", "Corregido: 6,00 € en Comida. Pan, hoy."]
+        assert (await rows(db))[0][0] == 6
+
+    run(scenario)
+
+
+def test_reports_read_the_database(model):
+    async def scenario(db):
+        guita = await prepared(db)
+        await spend(db, date(2026, 12, 5), 1234.5, "rent", False)
+        operations = ["total", "count", "average", "by_category", "by_month", "budget_status", "monthly_income"]
+        model.script = [calls(*[("spending_report", {"operation": o}) for o in operations],
+                              ("find_expenses", {"text": "ren", "categories": ["Vivienda"]})), says("ok")]
+        await guita.reply("u", "informe")
+        total, count, average, categories, months, _, _, found = results(model.requests[-1])
+        assert total == {"rows": [{"total": "1.234,50 €"}]} and count == {"rows": [{"count": 1}]}
+        assert categories["rows"][0]["category"] == "Vivienda" and months["rows"][0]["month"] == "2026-12"
+        assert (found["expenses"][0]["ref"], found["expenses"][0]["day_in_words"]) == ("g1", "5 de diciembre")
+
+    run(scenario)
+
+
+def test_temporary_gemini_error_is_retried():
+    replies = [httpx2.Response(503, json={"error": {"code": 503, "message": "overloaded"}}),
+               httpx2.Response(200, json={"id": "i", "status": "completed", "steps": [
+                   {"type": "model_output", "content": [{"type": "text", "text": "ok"}]}]})]
+    options = HTTP_OPTIONS.model_copy(update={
+        "async_client_args": {"transport": httpx2.MockTransport(lambda request: replies.pop(0))}})
+    client = genai.Client(api_key="test", http_options=types.HttpOptions(**options.model_dump(exclude_none=True)))
+    answer = asyncio.run(client.aio.interactions.create(model="m", input="x", store=False))
+    assert answer.output_text == "ok" and replies == []
