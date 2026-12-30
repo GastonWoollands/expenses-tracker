@@ -192,6 +192,10 @@ class Toolbox:
             raise ToolError("Nothing was changed: several expenses fit. Show them to the user and ask which one")
         return expense_id
 
+    def ask(self, refs: Iterable[str]) -> None:
+        """The answer asks the user to choose between these expenses."""
+        self._doubtful |= set(refs)
+
     @property
     def doubtful(self) -> List[str]:
         """Expenses the user has to choose from. To be passed as `asked` with their next message."""

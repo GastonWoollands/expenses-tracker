@@ -6,10 +6,11 @@ import asyncio
 import json
 import logging
 import os
-import re
 from collections import defaultdict
 from datetime import date
 from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, Field
 
 from config.settings import local_now
 from services.expense_service import ExpenseService
@@ -34,8 +35,17 @@ TOO_LONG = "Ese mensaje es demasiado largo. Escríbeme uno más corto."
 FAILED = "No he podido hacerlo y no he guardado nada. Vuelve a enviármelo en un momento."
 
 
-# How the answers announce a change. Checked against what the tools really did.
-ANNOUNCES_CHANGE = re.compile(r"\b(?:apuntad|corregid|borrad|eliminad|recuperad|restaurad|cambiad|modificad|actualizad|guardad|anotad)[oa]s?\b", re.IGNORECASE)
+class Answer(BaseModel):
+    """What the model returns. It says itself whether it announces a change, and that is compared with the tools.
+    Nothing here depends on how it words it."""
+    message: str = Field(description="The message for the user")
+    announces_change: bool = Field(
+        description="True if the message says that an expense has been written down, changed, deleted or restored now"
+    )
+    asks_to_choose: List[str] = Field(description="Refs of the expenses the message asks the user to choose from, or empty")
+
+
+ANSWER_FORMAT = {"type": "text", "mime_type": "application/json", "schema": Answer.model_json_schema()}
 NOTHING_CHANGED = (
     "<check>Your answer announces a change, but no tool has changed anything for this message. "
     "Call the tool now if the user asked for it; otherwise answer without announcing a change.</check>"
@@ -156,6 +166,7 @@ class ExpenseAgent:
                 input=steps,
                 system_instruction=instructions,
                 tools=toolbox.declarations(),
+                response_format=ANSWER_FORMAT,
                 generation_config={"thinking_level": THINKING},
                 store=False,  # Google does not keep the conversation
             )
@@ -163,11 +174,12 @@ class ExpenseAgent:
             steps += [step.model_dump() for step in interaction.steps]
             calls = [step for step in interaction.steps if step.type == "function_call"]
             if not calls:
-                answer = (interaction.output_text or "").strip()
-                if toolbox.receipts or not ANNOUNCES_CHANGE.search(answer):
-                    return answer
-                if checked:  # "no he borrado nada" is true; "Borrado: ..." is not
-                    return "" if ANNOUNCES_CHANGE.match(answer) else answer
+                answer = Answer.model_validate_json(interaction.output_text or "")
+                if toolbox.receipts or not answer.announces_change:
+                    toolbox.ask(answer.asks_to_choose)
+                    return answer.message.strip()
+                if checked:
+                    return ""
                 checked = True
                 steps.append(_text("user_input", NOTHING_CHANGED))
             for call in calls:

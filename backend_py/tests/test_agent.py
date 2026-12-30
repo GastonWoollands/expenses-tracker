@@ -26,8 +26,9 @@ class Step(SimpleNamespace):
         return dict(vars(self))
 
 
-def says(text):
-    return SimpleNamespace(steps=[Step(type="model_output", text=text)], output_text=text)
+def says(text, announces_change=False, asks=()):
+    answer = json.dumps({"message": text, "announces_change": announces_change, "asks_to_choose": list(asks)})
+    return SimpleNamespace(steps=[Step(type="model_output", text=answer)], output_text=answer)
 
 
 def calls(*tools):
@@ -215,16 +216,31 @@ def test_when_several_expenses_fit_it_has_to_ask(model):
     run(scenario)
 
 
+def test_a_question_asked_without_trying_is_remembered_too(model):
+    """Gemini really did this: it asked which one, and asked again after the answer."""
+    async def scenario(db):
+        guita = await prepared(db)
+        for amount in (20, 12):
+            await spend(db, date(2026, 12, 5), amount, "taxi", False)
+        model.script = [says("¿Cuál?", asks=["g1", "g2", "g99"])]
+        await guita.reply("u", "borra el taxi")
+        model.script = [calls(("delete_expense", {"ref": "g1", "also_fits": ["g2"]})), says("Borrado: 12,00 €.", True)]
+        assert await guita.reply("u", "el de 12") == "Borrado: 12,00 €."
+        assert [r[0] for r in await rows(db)] == [20]
+
+    run(scenario)
+
+
 def test_a_change_that_did_not_happen_is_never_announced(model):
     """Gemini really did this: "Borrado: 12,00 €" with the expense still there."""
     async def scenario(db):
         guita = await prepared(db)
         await spend(db, date(2026, 12, 5), 12, "taxi", False)
-        model.script = [says("Borrado: 12,00 €."), calls(("delete_expense", {"ref": "g1", "also_fits": []})), says("Borrado: 12,00 €.")]
+        model.script = [says("Borrado: 12,00 €.", True), calls(("delete_expense", {"ref": "g1", "also_fits": []})), says("Borrado: 12,00 €.", True)]
         assert await guita.reply("u", "el de 12") == "Borrado: 12,00 €." and await rows(db) == []
-        model.script = [says("Borrado: 12,00 €."), says("Borrado: 12,00 €.")]
+        model.script = [says("Borrado: 12,00 €.", True), says("Borrado: 12,00 €.", True)]
         assert await guita.reply("u", "el de 12") == module.FAILED
-        model.script = [says("No he borrado nada."), says("No he borrado nada.")]
+        model.script = [says("No he borrado nada.")]
         assert await guita.reply("u", "no") == "No he borrado nada."
 
     run(scenario)
