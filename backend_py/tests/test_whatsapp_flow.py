@@ -13,6 +13,7 @@ from chatbot.service import ChatbotService
 from config.settings import local_date_from_epoch
 from services import whatsapp_service as module
 from services.whatsapp_client import WhatsAppApiError, WhatsAppClient
+from utils.audio_transcription import TranscriptionResult
 
 MADRID = ZoneInfo("Europe/Madrid")
 EXPIRED = {"error": {"message": "The token has expired", "code": 190, "fbtrace_id": "T"}}
@@ -168,3 +169,44 @@ def test_voice_note_confirmed_after_midnight_keeps_its_day(service):
         avg_logprob=None, created_at=datetime.now(), sent_on=date(2026, 12, 31)))
     send(service, "sí", 2027, 1, 1, 0, 3)
     assert service.saved[0][0].date == datetime(2026, 12, 31)
+
+
+def voice_note(service, monkeypatch, transcribe):
+    replies = []
+
+    async def reply(number, text):
+        replies.append(text)
+
+    async def download(media_id):
+        return b"ogg"
+
+    async def not_a_question(text, user_id):
+        return SimpleNamespace(is_final=False)
+
+    service.send_whatsapp_reply = reply
+    service.client = SimpleNamespace(download_media=download)
+    monkeypatch.setattr(module, "transcribe_audio_bytes", transcribe)
+    monkeypatch.setattr(module, "normalize_expense_transcription", lambda text: text)
+    monkeypatch.setattr(
+        "chatbot.service.get_chatbot_service", lambda: SimpleNamespace(process_message=not_a_question))
+    module.voice_session_store.clear("34600000000")
+    asyncio.run(service.process_whatsapp_message({
+        "id": "v", "from": "34600000000", "type": "audio", "timestamp": epoch(2026, 12, 10, 12, 0),
+        "audio": {"id": "m", "mime_type": "audio/ogg; codecs=opus"}}))
+    return replies
+
+
+def test_voice_note_asks_before_saving(service, monkeypatch):
+    replies = voice_note(service, monkeypatch, lambda audio: TranscriptionResult("gasté 20 en taxi", -0.2, False))
+    assert "gasté 20 en taxi" in replies[-1] and service.saved == []
+    send(service, "sí", 2026, 12, 10, 12, 1)
+    assert len(service.saved) == 1
+
+
+def test_silent_voice_note_saves_nothing(service, monkeypatch):
+    def silent(audio):
+        raise ValueError("No speech in the audio")
+
+    replies = voice_note(service, monkeypatch, silent)
+    assert "couldn't understand" in replies[-1]
+    assert service.saved == [] and module.voice_session_store.get_pending("34600000000") is None

@@ -26,7 +26,6 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=8000
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
     libgomp1 \
     build-essential \
     && pip install --no-cache-dir --upgrade pip
@@ -38,6 +37,13 @@ WORKDIR /app
 # to locked versions leaves stale compiled files behind (e.g. charset_normalizer).
 COPY --from=builder /tmp/requirements.txt /tmp/requirements.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.txt && rm /tmp/requirements.txt
+
+# Whisper model, pinned and baked in so that the first voice note after a cold start
+# does not have to download it.
+ENV WHISPER_MODEL=/opt/whisper-small
+RUN python -c "from faster_whisper import download_model; \
+    download_model('Systran/faster-whisper-small', output_dir='$WHISPER_MODEL', \
+    revision='536b0662742c02347bc0e980a01041f333bce120')"
 
 # Create non-root user for security
 RUN useradd --create-home --shell /bin/bash app
