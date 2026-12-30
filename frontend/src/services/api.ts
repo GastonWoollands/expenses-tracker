@@ -85,6 +85,42 @@ export interface FixedExpenseUpdate {
   is_active?: boolean;
 }
 
+export interface Profile {
+  uid: string;
+  email: string;
+  name: string | null;
+  display_name: string | null;
+  is_admin: boolean;
+}
+
+export interface WhatsAppStatus {
+  connected: boolean;
+  waiting_for_code: boolean;
+  phone_ending: string | null;
+}
+
+export interface WhatsAppLink {
+  message: string;
+  url: string;
+  expires_at: string;
+}
+
+export interface Person {
+  email: string;
+  is_admin: boolean;
+  has_signed_in: boolean;
+  whatsapp_connected: boolean;
+}
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, detail: unknown) {
+    super(typeof detail === 'string' ? detail : `HTTP ${status}`);
+    this.status = status;
+  }
+}
+
 class ApiService {
   private async getAuthHeaders(): Promise<HeadersInit> {
     const token = await getSession();
@@ -93,7 +129,6 @@ class ApiService {
       throw new Error('User not authenticated');
     }
 
-    console.log('Auth headers prepared, token length:', token.length);
     return {
       'Authorization': `Bearer ${token}`,
       'Content-Type': 'application/json',
@@ -105,10 +140,8 @@ class ApiService {
     options: RequestInit = {}
   ): Promise<T> {
     const url = `${API_BASE_URL}${endpoint}`;
-    console.log('API: Making request to:', url, 'with options:', options);
     
     const headers = await this.getAuthHeaders();
-    console.log('API: Auth headers:', headers);
 
     const response = await fetch(url, {
       ...options,
@@ -118,16 +151,14 @@ class ApiService {
       },
     });
 
-    console.log('API: Response status:', response.status, response.statusText);
 
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
       console.error('API: Request failed:', response.status, response.statusText, error);
-      throw new Error(error.detail || `HTTP ${response.status}`);
+      throw new ApiError(response.status, error.detail || `HTTP ${response.status}`);
     }
 
     const data = await response.json();
-    console.log('API: Response data:', data);
     return data;
   }
 
@@ -149,9 +180,7 @@ class ApiService {
     if (startDate) params.append('start_date', startDate);
     if (endDate) params.append('end_date', endDate);
     
-    console.log('API: Getting expenses with limit:', limit, 'offset:', offset, 'startDate:', startDate, 'endDate:', endDate);
     const result = await this.request<Expense[]>(`/expenses?${params.toString()}`);
-    console.log('API: Expenses result:', result);
     return result;
   }
 
@@ -167,13 +196,11 @@ class ApiService {
   }
 
   async updateExpense(id: string, expense: ExpenseUpdate): Promise<Expense> {
-    console.log('API: updateExpense called with:', { id, expense });
     try {
       const result = await this.request<Expense>(`/expenses/${id}`, {
         method: 'PUT',
         body: JSON.stringify(expense),
       });
-      console.log('API: updateExpense success:', result);
       return result;
     } catch (error) {
       console.error('API: updateExpense error:', error);
@@ -182,12 +209,10 @@ class ApiService {
   }
 
   async deleteExpense(id: string): Promise<{ message: string }> {
-    console.log('API: deleteExpense called with id:', id);
     try {
       const result = await this.request<{ message: string }>(`/expenses/${id}`, {
         method: 'DELETE',
       });
-      console.log('API: deleteExpense success:', result);
       return result;
     } catch (error) {
       console.error('API: deleteExpense error:', error);
@@ -388,21 +413,29 @@ class ApiService {
     return this.request('/api/v1/budgets/all-categories');
   }
 
-  // User Profile
-  async getUserProfile(): Promise<any> {
+  // Account
+  async getProfile(): Promise<Profile> {
     return this.request('/api/v1/users/me');
   }
 
-  async updateUserProfile(profile: {
-    name?: string;
-    surname?: string;
-    phone_number?: string;
-    email?: string;
-  }): Promise<any> {
-    return this.request('/api/v1/users/me', {
-      method: 'PUT',
-      body: JSON.stringify(profile),
-    });
+  async getWhatsAppStatus(): Promise<WhatsAppStatus> {
+    return this.request('/api/v1/whatsapp');
+  }
+
+  async linkWhatsApp(): Promise<WhatsAppLink> {
+    return this.request('/api/v1/whatsapp/link', { method: 'POST' });
+  }
+
+  async getPeople(): Promise<Person[]> {
+    return this.request('/api/v1/people');
+  }
+
+  async invitePerson(email: string): Promise<{ invited: boolean }> {
+    return this.request('/api/v1/people', { method: 'POST', body: JSON.stringify({ email }) });
+  }
+
+  async removePerson(email: string): Promise<{ removed: boolean }> {
+    return this.request(`/api/v1/people/${encodeURIComponent(email)}`, { method: 'DELETE' });
   }
 
   // Chatbot

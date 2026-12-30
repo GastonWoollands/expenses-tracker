@@ -149,7 +149,7 @@ class WhatsAppService:
                     await self.send_whatsapp_reply(
                         from_number,
                         "No he guardado este mensaje: tu número no está conectado a Guita.\n\n"
-                        "Si tienes invitación, entra en la web y pulsa «Conectar WhatsApp».",
+                        "Si tienes invitación, entra en la web y abre «WhatsApp» en el menú.",
                     )
                 return
 

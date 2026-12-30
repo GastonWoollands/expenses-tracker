@@ -1,98 +1,79 @@
-/**
- * Login page component
- */
-
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Step } from '../components/Step';
 import { useAuth } from '../contexts/AuthContext';
-import { Eye, EyeOff, Mail, Lock } from 'lucide-react';
-import { Button, Input, FormField, Card, Alert, Container, Heading } from '../components';
+import { signInWithGoogle } from '../firebase/auth';
+
+const CLOSED_BY_USER = ['auth/popup-closed-by-user', 'auth/cancelled-popup-request', 'auth/user-cancelled'];
+
+function explain(code: string | undefined, withPassword: boolean): string {
+  if (code && CLOSED_BY_USER.includes(code)) return '';
+  if (code === 'auth/popup-blocked') return 'El navegador ha bloqueado la ventana de Google. Permítela y vuelve a intentarlo.';
+  if (code === 'auth/network-request-failed') return 'No hay conexión. Compruébala y vuelve a intentarlo.';
+  if (code === 'auth/too-many-requests') return 'Demasiados intentos. Espera unos minutos y vuelve a probar.';
+  if (code === 'auth/user-disabled') return 'Esta cuenta está desactivada.';
+  return withPassword ? 'El correo o la contraseña no son correctos.' : 'No hemos podido entrar con Google. Vuelve a intentarlo.';
+}
 
 const Login: React.FC = () => {
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
   const { signIn } = useAuth();
-  const navigate = useNavigate();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [withPassword, setWithPassword] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  // The route changes by itself once the account is known.
+  // The Google button is never disabled: an installed iPhone app is not told when its window closes.
+  const withGoogle = () => {
     setError('');
-    setLoading(true);
+    signInWithGoogle().catch((e) => setError(explain(e?.code, false)));
+  };
 
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setError('');
+    setBusy(true);
     try {
-      await signIn(email, password);
-      navigate('/dashboard');
-    } catch (error: any) {
-      setError(error.message || 'Failed to sign in');
+      await signIn(String(form.get('email')), String(form.get('password')));
+    } catch (e) {
+      setError(explain((e as { code?: string }).code, true));
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-surface text-fg py-16">
-      <Container width="sm">
-        <Card>
-          <div className="space-y-3 text-center">
-            <Heading level={2}>Sign in to your account</Heading>
-            <p className="text-sm text-fg-muted">
-              Or{' '}
-              <Link to="/register" className="font-medium text-accent hover:text-accent-hover underline-offset-2 hover:underline">
-                create a new account
-              </Link>
-            </p>
-          </div>
-
-          <form className="mt-6 space-y-5" onSubmit={handleSubmit}>
-            <FormField label="Email address" htmlFor="email">
-              <Input
-                id="email"
-                name="email"
-                type="email"
-                autoComplete="email"
-                required
-                placeholder="Email address"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                leftIcon={<Mail className="h-5 w-5" />}
-              />
-            </FormField>
-
-            <FormField label="Password" htmlFor="password">
-              <Input
-                id="password"
-                name="password"
-                type={showPassword ? 'text' : 'password'}
-                autoComplete="current-password"
-                required
-                placeholder="Password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                leftIcon={<Lock className="h-5 w-5" />}
-                rightAdornment={
-                  <button
-                    type="button"
-                    className="text-fg-muted hover:text-fg focus:outline-none"
-                    onClick={() => setShowPassword(!showPassword)}
-                  >
-                    {showPassword ? <EyeOff className="h-5 w-5" /> : <Eye className="h-5 w-5" />}
-                  </button>
-                }
-              />
-            </FormField>
-
-            {error && <Alert variant="error">{error}</Alert>}
-
-            <Button type="submit" className="w-full" isLoading={loading}>
-              Sign in
-            </Button>
-          </form>
-        </Card>
-      </Container>
-    </div>
+    <Step
+      title="Apunta tus gastos desde WhatsApp"
+      actions={
+        <>
+          {error && <p role="alert" className="g-alert g-small">{error}</p>}
+          {withPassword ? (
+            <form className="g-actions" onSubmit={submit}>
+              <div>
+                <label className="g-label" htmlFor="email">Correo</label>
+                <input className="g-input" id="email" name="email" type="email" autoComplete="email" required />
+              </div>
+              <div>
+                <label className="g-label" htmlFor="password">Contraseña</label>
+                <input className="g-input" id="password" name="password" type="password" autoComplete="current-password" required />
+              </div>
+              <button type="submit" className="g-button g-primary g-large" disabled={busy}>Entrar</button>
+              <button type="button" className="g-link" onClick={() => setWithPassword(false)}>Entrar con Google</button>
+            </form>
+          ) : (
+            <>
+              <button type="button" className="g-button g-primary g-large" onClick={withGoogle}>
+                Entrar con Google
+              </button>
+              <button type="button" className="g-link" onClick={() => setWithPassword(true)}>Tengo contraseña</button>
+              <p className="g-muted g-small" style={{ textAlign: 'center' }}>Necesitas una invitación para entrar.</p>
+            </>
+          )}
+        </>
+      }
+    >
+      <p className="g-muted">Escribe «12,50 supermercado» y Guita lo guarda. Aquí ves en qué se va el mes.</p>
+    </Step>
   );
 };
 

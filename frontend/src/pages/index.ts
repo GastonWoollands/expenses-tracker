@@ -8,4 +8,6 @@ export { default as Budget } from './Budget';
 export { default as Analytics } from './Analytics';
 export { default as FixedExpenses } from './FixedExpenses';
 export { default as Login } from './Login';
-export { default as Register } from './Register';
+export { default as ConnectWhatsApp } from './ConnectWhatsApp';
+export { default as People } from './People';
+export { default as NoAccess } from './NoAccess';

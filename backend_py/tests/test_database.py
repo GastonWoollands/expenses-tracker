@@ -333,7 +333,10 @@ def test_whatsapp_number_belongs_to_whoever_sends_the_code_from_it():
         await db.execute("UPDATE users SET phone_number = '34600000000' WHERE id = 'v'")
         first, _ = await access.create_link_code("u")
         code, _ = await access.create_link_code("u")
-        assert await access.link_phone(first, "34600000000") is None
+        assert code == first  # a second screen does not cancel the first one
+        await db.execute("UPDATE whatsapp_link_codes SET expires_at = NOW() + INTERVAL '30 seconds'")
+        code, _ = await access.create_link_code("u")
+        assert code != first and await access.link_phone(first, "34600000000") is None
         assert await access.has_link_code("u") and not await access.has_link_code("v")
         assert (await access.link_phone(code, "34600000000"))["email"] == "a@example.com"
         assert not await access.has_link_code("u")
@@ -344,6 +347,7 @@ def test_whatsapp_number_belongs_to_whoever_sends_the_code_from_it():
         code, _ = await access.create_link_code("u")
         await db.execute("UPDATE whatsapp_link_codes SET expires_at = NOW()")
         assert await access.link_phone(code, "34611111111") is None
+        assert await access.has_link_code("u")  # expired is not used
         code, _ = await access.create_link_code("u")
         await access.revoke("a@example.com")
         assert await access.link_phone(code, "34611111111") is None
