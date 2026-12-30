@@ -14,48 +14,61 @@ const ConnectWhatsApp: React.FC = () => {
   const { profile, whatsApp, setWhatsApp } = useAuth();
   const [stage, setStage] = useState<Stage>(whatsApp?.connected ? 'connected' : 'loading');
   const [link, setLink] = useState<WhatsAppLink | null>(null);
-  const asked = useRef(false);
+  const request = useRef(0);
 
   const newCode = useCallback(async () => {
+    const current = ++request.current;
     setStage('loading');
     try {
-      setLink(await apiService.linkWhatsApp());
+      const created = await apiService.linkWhatsApp();
+      if (current !== request.current) return;
+      setLink(created);
       setStage('ready');
     } catch {
-      setStage('error');
+      if (current === request.current) setStage('error');
     }
   }, []);
 
+  const connectedOnArrival = useRef(whatsApp?.connected ?? false);
   useEffect(() => {
-    // Each request replaces the previous code, so ask only once even if the effect runs twice.
-    if (stage !== 'loading' || asked.current) return;
-    asked.current = true;
-    newCode();
-  }, [stage, newCode]);
+    if (!connectedOnArrival.current) newCode();
+  }, [newCode]);
 
   const watching = stage === 'ready' || stage === 'waiting';
   useEffect(() => {
     if (!watching || !link) return;
-    const timer = setInterval(async () => {
-      if (document.hidden) return;
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    // One check at a time, and none may speak once this code is no longer the one on screen.
+    const check = async () => {
       const expired = Date.now() >= new Date(link.expires_at).getTime();
-      try {
-        const status = await apiService.getWhatsAppStatus();
-        // The code is used up when its message arrives. Once expired that proves nothing, but
-        // a number that was not there before does: the message came at the last moment.
-        const newNumber = status.phone_ending !== (whatsApp?.phone_ending ?? null);
-        if (status.connected && (newNumber || (!status.waiting_for_code && !expired))) {
-          setWhatsApp(status);
-          setStage('connected');
+      if (!document.hidden) {
+        try {
+          const status = await apiService.getWhatsAppStatus();
+          if (stopped) return;
+          // The server forgets a code only when its message arrives.
+          if (status.connected && !status.waiting_for_code) {
+            setWhatsApp(status);
+            setStage('connected');
+            return;
+          }
+        } catch {
+          // A failed check is not a failed connection: try again on the next one.
+          if (stopped) return;
+        }
+        if (expired) {
+          setStage('expired');
           return;
         }
-      } catch {
-        // A failed check is not a failed connection: try again on the next one.
       }
-      if (expired) setStage('expired');
-    }, CHECK_EVERY_MS);
-    return () => clearInterval(timer);
-  }, [watching, link, whatsApp, setWhatsApp]);
+      timer = setTimeout(check, CHECK_EVERY_MS);
+    };
+    timer = setTimeout(check, CHECK_EVERY_MS);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [watching, link, setWhatsApp]);
 
   const later = <Link className="g-link" to="/dashboard">Ahora no</Link>;
 

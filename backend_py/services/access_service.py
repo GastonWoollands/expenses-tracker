@@ -123,6 +123,14 @@ class AccessService:
     # WhatsApp ---------------------------------------------------------------
 
     async def create_link_code(self, user_id: str) -> Tuple[str, datetime]:
+        """The code still waiting to be sent, or a new one. Reusing it keeps the message valid
+        on every screen where it is shown: a laptop with the QR and the phone itself."""
+        waiting = await self.neon.fetchrow(
+            "SELECT code, expires_at FROM whatsapp_link_codes "
+            "WHERE user_id = $1 AND expires_at > NOW() + INTERVAL '1 minute'", user_id
+        )
+        if waiting:
+            return waiting["code"], waiting["expires_at"]
         code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
         expires_at = datetime.now(timezone.utc) + LINK_CODE_TTL
         await self.neon.execute(
@@ -133,9 +141,10 @@ class AccessService:
         return code, expires_at
 
     async def has_link_code(self, user_id: str) -> bool:
-        """Whether a code is still waiting to be sent."""
+        """Whether a code was asked for and not used. An expired one counts, so that it is
+        never mistaken for a used one."""
         return await self.neon.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM whatsapp_link_codes WHERE user_id = $1 AND expires_at > NOW())", user_id
+            "SELECT EXISTS (SELECT 1 FROM whatsapp_link_codes WHERE user_id = $1)", user_id
         )
 
     async def link_phone(self, code: str, phone: str) -> Optional[Dict[str, Any]]:

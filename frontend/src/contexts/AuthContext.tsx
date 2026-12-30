@@ -73,7 +73,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const handleSignIn = async (email: string, password: string) => {
     const { error } = await signIn(email, password)
-    if (error) throw new Error(error.message)
+    if (error) throw Object.assign(new Error(error.message), { code: error.code })
   }
 
   const handleLogout = async () => {

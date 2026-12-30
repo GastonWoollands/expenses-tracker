@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 const fake = vi.hoisted(() => ({
   user: null as null | { uid: string; email: string },
   google: vi.fn(),
+  password: vi.fn(),
   api: {
     getProfile: vi.fn(), getWhatsAppStatus: vi.fn(), linkWhatsApp: vi.fn(),
     getPeople: vi.fn(), invitePerson: vi.fn(), removePerson: vi.fn(),
@@ -14,7 +15,7 @@ vi.mock('../../firebase/auth', () => ({
   onAuthStateChange: (callback: (user: unknown) => void) => { callback(fake.user); return () => {}; },
   formatAuthUser: (user: unknown) => user,
   signInWithGoogle: fake.google,
-  signIn: vi.fn(),
+  signIn: fake.password,
   logout: vi.fn(async () => ({ error: null })),
 }));
 vi.mock('../../services/api', async (original) => ({
@@ -107,6 +108,7 @@ test('changing number waits for the new message instead of showing the old numbe
   await open('/connect');
   fireEvent.click(screen.getByText('Conectar otro número'));
   await settle();
+  expect(fake.api.linkWhatsApp).toHaveBeenCalledTimes(1);
   await wait(3000);
   expect(screen.queryByText('WhatsApp conectado')).toBeNull();
   fake.api.getWhatsAppStatus.mockResolvedValue(status(true));
@@ -136,10 +138,53 @@ test('changing number: an unused code that expires is not a new connection', asy
   await open('/connect');
   fireEvent.click(screen.getByText('Conectar otro número'));
   await settle();
-  await wait(597_000);
-  fake.api.getWhatsAppStatus.mockResolvedValue(status(true));
-  await wait(3000);
+  await wait(603_000);
   expect(screen.getByText('El código ha caducado')).toBeInTheDocument();
+});
+
+test('a check that answers late never undoes what is on screen', async () => {
+  await open('/connect');
+  const answers: Array<(value: unknown) => void> = [];
+  fake.api.getWhatsAppStatus.mockImplementation(() => new Promise((resolve) => answers.push(resolve)));
+  await wait(30_000);
+  expect(answers).toHaveLength(1);
+  fireEvent.click(screen.getByText('Ahora no'));
+  answers[0](status(true));
+  await settle();
+  expect(screen.getByText('El mes')).toBeInTheDocument();
+});
+
+test('a connected person can reach the page to change number', async () => {
+  fake.api.getWhatsAppStatus.mockResolvedValue(status(true));
+  await open('/dashboard');
+  fireEvent.click(screen.getAllByText('WhatsApp')[0]);
+  await settle();
+  expect(screen.getByText('Conectar otro número')).toBeInTheDocument();
+});
+
+test('a Google window that never answers does not block the page', async () => {
+  fake.user = null;
+  await open('/login');
+  fake.google.mockReturnValue(new Promise(() => {}));
+  fireEvent.click(screen.getByText('Entrar con Google'));
+  await settle();
+  expect(screen.getByText('Entrar con Google')).toBeEnabled();
+});
+
+test.each([
+  ['auth/invalid-credential', 'no son correctos'],
+  ['auth/network-request-failed', 'No hay conexión'],
+  ['auth/too-many-requests', 'Demasiados intentos'],
+])('password sign-in explains %s', async (code, text) => {
+  fake.user = null;
+  fake.password.mockResolvedValue({ user: null, error: { code, message: 'x' } });
+  await open('/login');
+  fireEvent.click(screen.getByText('Tengo contraseña'));
+  fireEvent.change(screen.getByLabelText('Correo'), { target: { value: 'ana@example.com' } });
+  fireEvent.change(screen.getByLabelText('Contraseña'), { target: { value: 'x' } });
+  fireEvent.click(screen.getByText('Entrar'));
+  await settle();
+  expect(screen.getByRole('alert')).toHaveTextContent(text);
 });
 
 test('people: invite, remove, and nobody else gets in', async () => {

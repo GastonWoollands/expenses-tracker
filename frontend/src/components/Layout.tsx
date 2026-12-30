@@ -33,7 +33,7 @@ const Layout: React.FC = () => {
     { name: 'Fixed Expenses', href: '/fixed-expenses', icon: Repeat },
     { name: 'Budget', href: '/budget', icon: Wallet },
     { name: 'Analytics', href: '/analytics', icon: BarChart3 },
-    ...(whatsApp?.connected ? [] : [{ name: 'Conectar WhatsApp', href: '/connect', icon: MessageCircle }]),
+    { name: whatsApp?.connected ? 'WhatsApp' : 'Conectar WhatsApp', href: '/connect', icon: MessageCircle },
     ...(profile?.is_admin ? [{ name: 'Personas', href: '/people', icon: Users }] : []),
   ];
 

@@ -5,11 +5,13 @@ import { signInWithGoogle } from '../firebase/auth';
 
 const CLOSED_BY_USER = ['auth/popup-closed-by-user', 'auth/cancelled-popup-request', 'auth/user-cancelled'];
 
-function explain(code?: string): string {
+function explain(code: string | undefined, withPassword: boolean): string {
   if (code && CLOSED_BY_USER.includes(code)) return '';
   if (code === 'auth/popup-blocked') return 'El navegador ha bloqueado la ventana de Google. Permítela y vuelve a intentarlo.';
   if (code === 'auth/network-request-failed') return 'No hay conexión. Compruébala y vuelve a intentarlo.';
-  return 'No hemos podido entrar con Google. Vuelve a intentarlo.';
+  if (code === 'auth/too-many-requests') return 'Demasiados intentos. Espera unos minutos y vuelve a probar.';
+  if (code === 'auth/user-disabled') return 'Esta cuenta está desactivada.';
+  return withPassword ? 'El correo o la contraseña no son correctos.' : 'No hemos podido entrar con Google. Vuelve a intentarlo.';
 }
 
 const Login: React.FC = () => {
@@ -18,22 +20,25 @@ const Login: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [withPassword, setWithPassword] = useState(false);
 
-  const enter = async (how: () => Promise<void>, message: (code?: string) => string) => {
+  // The route changes by itself once the account is known.
+  // The Google button is never disabled: an installed iPhone app is not told when its window closes.
+  const withGoogle = () => {
+    setError('');
+    signInWithGoogle().catch((e) => setError(explain(e?.code, false)));
+  };
+
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
     setError('');
     setBusy(true);
     try {
-      await how(); // the route changes by itself once the account is known
+      await signIn(String(form.get('email')), String(form.get('password')));
     } catch (e) {
-      setError(message((e as { code?: string }).code));
+      setError(explain((e as { code?: string }).code, true));
     } finally {
       setBusy(false);
     }
-  };
-
-  const submit = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const form = new FormData(event.currentTarget);
-    enter(() => signIn(String(form.get('email')), String(form.get('password'))), () => 'El correo o la contraseña no son correctos.');
   };
 
   return (
@@ -57,7 +62,7 @@ const Login: React.FC = () => {
             </form>
           ) : (
             <>
-              <button type="button" className="g-button g-primary g-large" disabled={busy} onClick={() => enter(signInWithGoogle, explain)}>
+              <button type="button" className="g-button g-primary g-large" onClick={withGoogle}>
                 Entrar con Google
               </button>
               <button type="button" className="g-link" onClick={() => setWithPassword(true)}>Tengo contraseña</button>

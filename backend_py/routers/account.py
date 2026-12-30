@@ -50,7 +50,7 @@ async def whatsapp_status(user: User = Depends(get_current_user)):
 
 @router.post("/whatsapp/link", response_model=WhatsAppLink)
 async def link_whatsapp(user: User = Depends(get_current_user)):
-    """A message that connects the number it is sent from. Asking again replaces the code."""
+    """A message that connects the number it is sent from. Asking again gives the same code while it is valid."""
     code, expires_at = await AccessService().create_link_code(user.uid)
     message = f"Conectar Guita {code[:4]}-{code[4:]}"
     number = await whatsapp_service.client.display_number()
