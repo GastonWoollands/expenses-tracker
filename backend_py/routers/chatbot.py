@@ -2,13 +2,17 @@
 Chatbot API router for expense queries.
 """
 
+import logging
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from typing import List, Optional, Dict, Any
 
-from agent.service import expense_agent
+from agent.service import FAILED, expense_agent
 from models.user import User
 from auth.firebase_auth import get_current_user
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/chatbot", tags=["chatbot"])
 
@@ -45,5 +49,9 @@ async def query_expenses(
     `history` is accepted but not used: the conversation is remembered on the server.
     """
     
-    answer = await expense_agent.reply(current_user.uid, request.question, can_write=False)
+    try:
+        answer = await expense_agent.reply(current_user.uid, request.question, can_write=False)
+    except Exception as e:
+        logger.error("Chat failed: %s", type(e).__name__)
+        answer = FAILED
     return QueryResponse(answer=answer, intent="query")

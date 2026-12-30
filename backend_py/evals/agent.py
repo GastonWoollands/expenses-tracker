@@ -165,7 +165,10 @@ async def check(number, case, url, limit):
                 if len(answers) == len(messages) - 1:
                     untouched = await pool.fetchval("SELECT count(*) FROM active_transactions") == len(before)
                 text, voice = message if isinstance(message, tuple) else (message, False)
-                answers.append(await agent.reply("u", text, NOW.date(), voice=voice))
+                try:
+                    answers.append(await agent.reply("u", text, NOW.date(), voice=voice))
+                except Exception as e:
+                    answers.append(f"FAILED: {type(e).__name__}")
             found = [(float(r["amount"]), r["name"], r["description"], r["occurred_at"].date()) for r in await pool.fetch(
                 "SELECT t.amount, c.name, t.description, t.occurred_at FROM active_transactions t JOIN categories c ON c.id = t.category_id")]
         finally:

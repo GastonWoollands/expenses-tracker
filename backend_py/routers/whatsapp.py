@@ -9,7 +9,7 @@ import hmac
 import json
 import logging
 import os
-from typing import Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse
@@ -78,17 +78,13 @@ async def whatsapp_verify(request: Request):
     raise HTTPException(status.HTTP_403_FORBIDDEN, "Verification failed")
 
 
-async def process_messages(data: dict) -> None:
-    for entry in data.get("entry", []):
-        for change in entry.get("changes", []):
-            for message in change.get("value", {}).get("messages", []):
-                message_id = message.get("id")
-                if message_id:
-                    if whatsapp_service.is_message_processed(message_id):
-                        logger.info("Message already processed, skipping")
-                        continue
-                    whatsapp_service.mark_message_processed(message_id)
-                await whatsapp_service.process_whatsapp_message(message)
+def messages_in(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        message
+        for entry in data.get("entry", [])
+        for change in entry.get("changes", [])
+        for message in change.get("value", {}).get("messages", [])
+    ]
 
 
 @router.post("/webhook")
@@ -96,21 +92,26 @@ async def process_messages(data: dict) -> None:
 async def whatsapp_webhook(
     background_tasks: BackgroundTasks, raw_body: bytes = Depends(verified_body)
 ):
-    """Receive messages; answer 200 at once and process in the background."""
+    """Store the messages and answer 200. If they cannot be stored, the error makes Meta send them again."""
     try:
         data = json.loads(raw_body)
     except ValueError:
         return {"status": "ignored", "detail": "invalid json"}
     if not isinstance(data, dict) or data.get("object") != "whatsapp_business_account":
         return {"status": "ignored"}
-    background_tasks.add_task(process_messages, data)
+    for message in messages_in(data):
+        stranger = await whatsapp_service.receive(message)
+        if stranger:
+            background_tasks.add_task(whatsapp_service.reply_to_stranger, stranger)
     return {"status": "ok"}
 
 
 @router.post("/whatsapp/send_message", dependencies=[Depends(verify_api_token)])
 async def send_message(data: DirectMessage):
-    """Direct API to classify and save a message, then notify the user via WhatsApp"""
-    await whatsapp_service.process_whatsapp_message(
-        {"from": data.from_number, "type": "text", "text": {"body": data.message}}
+    """Put a message in the queue as if the user had written it. The reply goes to their WhatsApp."""
+    stranger = await whatsapp_service.receive(
+        {"from": data.from_number, "type": "text", "text": {"body": data.message}}, signed=False
     )
+    if stranger:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "That number is not connected")
     return {"status": "ok"}

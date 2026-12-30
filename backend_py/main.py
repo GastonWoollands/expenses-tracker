@@ -98,9 +98,19 @@ async def startup_event():
     # The server sleeps, so catch up on anything due since it last ran
     await scheduler_service.apply_due_fixed_expenses()
 
+    # Messages that were waiting, or half done when the previous process stopped
+    from services.whatsapp_service import whatsapp_service
+    await whatsapp_service.inbox.forget_old()
+    if scheduler_service.scheduler:
+        scheduler_service.scheduler.add_job(whatsapp_service.inbox.forget_old, "cron", hour=3, id="forget_old_messages")
+    await whatsapp_service.inbox.start()
+
 @app.on_event("shutdown")
 async def shutdown_event():
-    """Close database connection pool and shutdown scheduler"""
+    """Stop the message queue and the scheduler, and then close the database connections"""
+    from services.whatsapp_service import whatsapp_service
+    await whatsapp_service.inbox.stop()
+
     # Shutdown scheduler first
     from services.scheduler_service import scheduler_service
     await scheduler_service.shutdown()

@@ -23,9 +23,9 @@ def local_now() -> datetime:
     return datetime.now(APP_TIMEZONE)
 
 
-def local_date_from_epoch(epoch: Optional[str]) -> date:
-    """Local calendar date of a WhatsApp `timestamp` (Unix seconds, sent as text)."""
+def local_time_from_epoch(epoch: Optional[str]) -> datetime:
+    """Local time of a WhatsApp `timestamp` (Unix seconds, sent as text)."""
     try:
-        return datetime.fromtimestamp(int(epoch), APP_TIMEZONE).date()
+        return datetime.fromtimestamp(int(epoch), APP_TIMEZONE)
     except (TypeError, ValueError, OverflowError, OSError):
-        return local_now().date()
+        return local_now()

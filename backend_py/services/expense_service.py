@@ -27,8 +27,11 @@ class ExpenseService:
             return dt.replace(tzinfo=None)
         return dt
     
-    async def create_expense(self, expense_data: ExpenseCreate, user_id: str) -> Expense:
-        """Create a new expense (stored as transaction)"""
+    async def create_expense(
+        self, expense_data: ExpenseCreate, user_id: str,
+        source: Optional[str] = None, source_message_id: Any = None, source_item: Optional[int] = None,
+    ) -> Expense:
+        """Create a new expense (stored as transaction). The source is the message it comes from, and its place in it."""
         # First, get or create a default account for the user
         account_id = await self._get_or_create_default_account(user_id)
         
@@ -41,9 +44,9 @@ class ExpenseService:
         query = """
             INSERT INTO transactions (
                 id, user_id, account_id, category_id, type, amount, 
-                currency, description, occurred_at, created_at
+                currency, description, occurred_at, created_at, source, source_message_id, source_item
             )
-            VALUES ($1, $2, $3, $4, 'expense', $5, $6, $7, $8, NOW())
+            VALUES ($1, $2, $3, $4, 'expense', $5, $6, $7, $8, clock_timestamp(), $9, $10, $11)
             RETURNING *
         """
         
@@ -56,7 +59,8 @@ class ExpenseService:
             float(expense_data.amount),
             expense_data.currency or "EUR",  # Use provided currency or default to EUR
             expense_data.description,
-            expense_data.date
+            expense_data.date,
+            source, source_message_id, source_item,
         )
         
         if result:

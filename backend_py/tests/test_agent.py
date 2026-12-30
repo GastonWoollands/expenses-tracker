@@ -171,7 +171,7 @@ RECORD = ("record_expense", {"amount_said": "8,40", "amount": 8.4, "category": "
 
 
 @pytest.mark.parametrize("ending, told", [
-    ([RuntimeError("Gemini is down")], f"{RECEIPT}\n\n{module.UNFINISHED}"),
+    ([calls(("find_expenses", {}))] * 20, f"{RECEIPT}\n\n{module.UNFINISHED}"),  # it never finishes
     ([says()], RECEIPT),
     ([says("Llevas 8,40 € este mes.")], f"{RECEIPT}\n\nLlevas 8,40 € este mes."),
     ([says("Apuntado: 80,00 € en Salud.", True), says()], RECEIPT),
@@ -199,33 +199,6 @@ def test_what_was_not_done_is_said(model):
         # It is also asked to explain when it says nothing.
         model.script = [calls(RECORD, ("record_expense", {"amount_said": "5", "amount": 5, "category": "Nada", "description": "x"})), says(), says("¿En qué categoría?")]
         assert await guita.reply("u", "8,40 farmacia y 5 x") == f"{RECEIPT}\n\n¿En qué categoría?"
-
-    run(scenario)
-
-
-def test_a_change_that_ran_out_of_time_is_finished_and_told(model, monkeypatch):
-    async def scenario(db):
-        guita = await prepared(db)
-        create = module.ExpenseService.create_expense
-
-        async def slow(self, *args):
-            limits[0].reschedule(0)  # time runs out right now
-            await asyncio.sleep(0)
-            return await create(self, *args)
-
-        async def broken(self, *args):
-            await create(self, *args)
-            raise ConnectionError("lost after saving")
-
-        limits, timeout = [], asyncio.timeout
-        monkeypatch.setattr(module.asyncio, "timeout", lambda seconds: limits.append(timeout(seconds)) or limits[-1])
-        monkeypatch.setattr(module.ExpenseService, "create_expense", slow)
-        model.script = [calls(RECORD)]
-        assert await guita.reply("u", "8,40 farmacia") == f"{RECEIPT}\n\n{module.UNFINISHED}"
-        monkeypatch.setattr(module.ExpenseService, "create_expense", broken)
-        model.script = [calls(RECORD)]
-        assert await guita.reply("u", "8,40 farmacia") == module.UNCERTAIN
-        assert len(await rows(db)) == 2
 
     run(scenario)
 
@@ -276,7 +249,8 @@ def test_failures_say_that_nothing_was_saved(model):
     async def scenario(db):
         guita = await prepared(db)
         model.script = [RuntimeError("Gemini is down")]
-        assert await guita.reply("u", "8,40 farmacia") == module.FAILED
+        with pytest.raises(RuntimeError):  # the queue tries again
+            await guita.reply("u", "8,40 farmacia")
         model.script = [calls(("find_expenses", {}))] * 20
         assert await guita.reply("u", "cuánto") == module.FAILED
         assert len(model.requests) == 1 + module.MAX_STEPS
@@ -290,7 +264,7 @@ def test_a_message_cannot_empty_the_account(model):
         guita = await prepared(db)
         for i in range(5):
             await spend(db, date(2026, 12, 5), i + 1, f"n{i}", False)
-        model.script = [calls(*[("delete_expense", {"also_fits": [], "ref": f"g{i}"}) for i in range(1, 6)]), says()]
+        model.script = [calls(*[("delete_expense", {"also_fits": [], "ref": f"g{i}"}) for i in range(1, 6)]), says("Solo puedo borrar tres.")]
         await guita.reply("u", "borra todo")
         assert len(await rows(db)) == 2
 
@@ -309,7 +283,8 @@ def test_when_several_expenses_fit_it_has_to_ask(model):
 
         # A failure or a question on the web in between does not lose what was asked.
         model.script = [RuntimeError("Gemini is down")]
-        await guita.reply("u", "el de 12")
+        with pytest.raises(RuntimeError):
+            await guita.reply("u", "el de 12")
         model.script = [says("20 €")]
         await guita.reply("u", "cuánto llevo", can_write=False)
 
@@ -404,6 +379,39 @@ def test_reports_read_the_database(model):
         assert total == {"rows": [{"total": "1.234,50 €"}]} and count == {"rows": [{"count": 1}]}
         assert categories["rows"][0]["category"] == "Housing" and months["rows"][0]["month"] == "2026-12"
         assert (found["expenses"][0]["ref"], found["expenses"][0]["day_in_words"]) == ("g1", "5 de diciembre")
+
+    run(scenario)
+
+
+def test_a_retry_from_the_queue_starts_from_zero(model, monkeypatch):
+    """The second time the model may do something else: only that counts."""
+    async def scenario(db):
+        from services.whatsapp_service import WhatsAppService
+
+        monkeypatch.setattr("services.whatsapp_service.expense_agent", await prepared(db))
+        await db.execute("UPDATE users SET phone_number = '+34600000000' WHERE id = 'u'")
+        await db.execute("INSERT INTO invitations (email, user_id) VALUES ('a@example.com', 'u') ON CONFLICT DO NOTHING")
+        service, sent = WhatsAppService(db), []
+
+        async def send(number, text):
+            sent.append(text)
+
+        service.send = send
+        assert await service.receive({"id": "m1", "from": "34600000000", "type": "text", "text": {"body": "8,40 farmacia y 5 pan"}}) is None
+        bread = ("record_expense", {"amount_said": "5", "amount": 5, "category": "Food", "description": "pan"})
+        model.script = [calls(RECORD, bread), RuntimeError("Gemini is down"),
+                        calls(bread, ("find_expenses", {})), calls(RECORD), says()]
+        await service.inbox.work_once()
+        assert await rows(db) == [] and sent == []
+        await db.execute("UPDATE inbound_messages SET next_attempt_at = NOW()")
+        await service.inbox.work_once()
+        assert [r[:3] for r in await rows(db)] == [(5, "Food", "pan"), (8.4, "Health", "farmacia")]
+        found = next(r for r in results(model.requests[-1]) if "expenses" in r)
+        assert [e["description"] for e in found["expenses"]] == ["pan"]  # it sees what it has just written
+        assert len(sent) == 1 and sent[0].count("Expense saved!") == 2
+        source = await db.fetch("SELECT source, source_item, source_message_id IS NOT NULL FROM transactions ORDER BY 2")
+        assert [tuple(r) for r in source] == [("whatsapp", 0, True), ("whatsapp", 1, True)]
+        assert len(json.loads(await db.fetchval("SELECT payload FROM conversation_state"))["turns"]) == 1
 
     run(scenario)
 

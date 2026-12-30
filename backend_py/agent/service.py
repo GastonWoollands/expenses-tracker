@@ -35,7 +35,6 @@ RECENT_EXPENSES = 5
 TOO_LONG = "Ese mensaje es demasiado largo. Escríbeme uno más corto."
 FAILED = "No he podido hacerlo y no he guardado nada. Vuelve a enviármelo en un momento."
 UNFINISHED = "No he podido terminar: si pedías algo más, vuelve a enviarme solo eso."
-UNCERTAIN = "Algo ha fallado a mitad y no sé si se ha guardado. Mira tus gastos antes de repetirlo."
 
 
 class Answer(BaseModel):
@@ -72,61 +71,56 @@ class ExpenseAgent:
         return self._neon
 
     async def reply(
-        self, user_id: str, message: str, sent_on: Optional[date] = None, voice: bool = False, can_write: bool = True
+        self, user_id: str, message: str, sent_on: Optional[date] = None, voice: bool = False,
+        can_write: bool = True, db: Any = None, message_id: Any = None,
     ) -> str:
-        """Do what the message asks and return the answer. Never raises."""
+        """
+        Do what the message asks and return the answer.
+
+        Raises if it cannot finish. To write, `db` must be an open transaction, so that a
+        failure leaves nothing half done. `message_id` is the message of the queue.
+        """
         message = message.strip()
         if len(message) > MAX_MESSAGE_LENGTH:
             return TOO_LONG
-        # One message at a time, so that a correction sees the expense it corrects.
-        async with self._turn[user_id]:
-            return await self._reply(user_id, message, sent_on, voice, can_write)
+        # The web chat and WhatsApp share the memory of the conversation.
+        async with self._turn[user_id], asyncio.timeout(MAX_SECONDS):
+            return await self._reply(db or self._database(), user_id, message, sent_on, voice, can_write, message_id)
 
-    async def _reply(self, user_id: str, message: str, sent_on: Optional[date], voice: bool, can_write: bool) -> str:
-        toolbox: Optional[Toolbox] = None
-        memory: Dict[str, List[Any]] = {"turns": [], "changes": [], "asked": []}
-        answer: Optional[Answer] = None
+    async def _reply(
+        self, neon: Any, user_id: str, message: str, sent_on: Optional[date], voice: bool, can_write: bool, message_id: Any
+    ) -> str:
         now = local_now()
-        try:
-            async with asyncio.timeout(MAX_SECONDS):
-                neon = self._database()
-                today = sent_on or now.date()
-                queries = QueryExecutor(neon)
-                expenses = ExpenseService()
-                expenses.neon = neon
-                memory = await Memory(neon).load(user_id, now)
-                toolbox = Toolbox(
-                    user_id, expenses, queries, await queries.category_names(user_id), today, now.date(), can_write,
-                    asked=memory["asked"], said=[*(turn["user"] for turn in memory["turns"]), message],
-                )
-                context = await self._context(user_id, toolbox, queries, memory["changes"])
-                answer = await self._run(toolbox, memory["turns"], context, message, voice, today, can_write)
-        except Exception as e:
-            logger.error("Agent failed: %s", type(e).__name__)
+        today = sent_on or now.date()
+        queries = QueryExecutor(neon)
+        expenses = ExpenseService()
+        expenses.neon = neon
+        memory = await Memory(neon).load(user_id, now)
+        toolbox = Toolbox(
+            user_id, expenses, queries, await queries.category_names(user_id), today, now.date(), can_write,
+            asked=memory["asked"], said=[*(turn["user"] for turn in memory["turns"]), message], message_id=message_id,
+        )
+        context = await self._context(user_id, toolbox, queries, memory["changes"])
+        answer = await self._run(toolbox, memory["turns"], context, message, voice, today, can_write)
 
         told = self._told(answer, toolbox)
-        if toolbox:
-            at = now.isoformat()
-            memory["turns"].append({
-                "at": at, "day": today.isoformat(), "user": message, "receipts": toolbox.receipts,
-                "message": "\n".join([answer.message, *toolbox.options(answer.asks_to_choose)]).strip() if answer else UNFINISHED if toolbox.receipts else told,
-            })
-            memory["changes"].extend({**change, "at": at} for change in toolbox.changes)
-            if answer and can_write:  # otherwise the question is still waiting for its answer
-                memory["asked"] = toolbox.doubtful
-            try:
-                await Memory(self._database()).save(user_id, memory)
-            except Exception as e:
-                logger.error("Agent memory not saved: %s", type(e).__name__)
+        said = "\n".join([answer.message, *toolbox.options(answer.asks_to_choose)]).strip() if answer else None
+        at = now.isoformat()
+        memory["turns"].append({
+            "at": at, "day": today.isoformat(), "user": message, "receipts": toolbox.receipts,
+            "message": said if answer else UNFINISHED if toolbox.receipts else told,
+        })
+        memory["changes"].extend({**change, "at": at} for change in toolbox.changes)
+        if answer and can_write:  # otherwise the question is still waiting for its answer
+            memory["asked"] = toolbox.doubtful
+        await Memory(neon).save(user_id, memory)
         return told
 
     @staticmethod
-    def _told(answer: Optional[Answer], toolbox: Optional[Toolbox]) -> str:
+    def _told(answer: Optional[Answer], toolbox: Toolbox) -> str:
         """The changes, as they are in the database, and then what the model adds."""
-        lines = list(toolbox.receipts) if toolbox else []
-        if toolbox and toolbox.uncertain:
-            lines.append(UNCERTAIN)
-        elif lines and not answer:
+        lines = list(toolbox.receipts)
+        if lines and not answer:
             lines.append(UNFINISHED)
         if answer and answer.message:
             lines.append("\n".join([answer.message, *toolbox.options(answer.asks_to_choose)]))

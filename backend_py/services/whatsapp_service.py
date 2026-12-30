@@ -1,24 +1,22 @@
 """
-WhatsApp service for processing WhatsApp messages and saving expenses
+What Guita does with a WhatsApp message. The queue (services/inbox.py) decides when.
 """
 
 import asyncio
 import logging
-from textwrap import shorten
-from datetime import date, datetime, timedelta
-from typing import Optional, Dict, Any, List
 from collections import defaultdict
+from datetime import datetime, timedelta
+from textwrap import shorten
+from typing import Any, Dict, List, Optional
 
 from agent.service import expense_agent
+from config.settings import APP_TIMEZONE, local_time_from_epoch
 from services.access_service import AccessService, link_code_in
-from config.settings import local_date_from_epoch
+from services.inbox import Inbox
 from services.whatsapp_client import WhatsAppApiError, WhatsAppClient
 from utils.audio_transcription import transcribe_audio_bytes
 
 logger = logging.getLogger(__name__)
-
-processed_messages = set()
-message_timestamps = defaultdict(list)
 
 MAX_TEXT = 4096  # WhatsApp rejects longer ones
 MAX_HEARD = 300
@@ -26,30 +24,55 @@ MAX_STRANGER_REPLIES = 5
 stranger_replies: Dict[str, List[datetime]] = defaultdict(list)
 
 
+STRANGER = (
+    "No he guardado este mensaje: tu número no está conectado a Guita.\n\n"
+    "Si tienes invitación, entra en la web y abre «WhatsApp» en el menú."
+)
+WRONG_CODE = "Ese código no vale o ha caducado. Pide otro en la web y envíame el mensaje nuevo."
+NOT_HEARD = "No he entendido la nota de voz. Vuelve a enviarla o escríbeme el gasto."
+
+
 class WhatsAppService:
-    """Service for WhatsApp message processing and expense saving"""
-
-    def __init__(self):
+    def __init__(self, neon: Any = None):
         self.client = WhatsAppClient()
-        self.access = AccessService()
+        self.access = AccessService(neon)
+        self.inbox = Inbox(self, neon)
+        self._transcribing = asyncio.Semaphore(1)  # each one takes a whole CPU
 
-    def is_message_processed(self, message_id: str) -> bool:
-        return message_id in processed_messages
+    async def receive(self, message: Dict[str, Any], signed: bool = True) -> Optional[str]:
+        """
+        Put a message in the queue. Raises if it cannot be stored, so that Meta sends it again.
 
-    def mark_message_processed(self, message_id: str):
-        processed_messages.add(message_id)
-        message_timestamps[message_id].append(datetime.now())
+        What strangers write is not stored: the number to tell that they are not connected is returned.
+        """
+        sender, kind = message.get("from"), message.get("type")
+        payload: Dict[str, Any] = {"from": sender}
+        if kind == "text":
+            payload["text"] = (message.get("text") or {}).get("body") or ""
+            if not payload["text"].strip():
+                return None
+            # Only a message signed by Meta proves who is writing.
+            code = link_code_in(payload["text"]) if signed else None
+            if code:
+                kind, payload = "link", {"from": sender, "code": code}
+        elif kind in ("audio", "voice"):
+            kind, payload["media"] = "audio", (message.get("audio") or message.get("voice") or {}).get("id")
+        else:
+            logger.info("Ignoring unsupported message type: %s", kind)
+            return None
 
-        cutoff = datetime.now() - timedelta(hours=24)
-        for msg_id, timestamps in list(message_timestamps.items()):
-            message_timestamps[msg_id] = [ts for ts in timestamps if ts > cutoff]
-            if not message_timestamps[msg_id]:
-                del message_timestamps[msg_id]
-                if msg_id in processed_messages:
-                    processed_messages.remove(msg_id)
+        if kind != "link" and not await self.access.user_by_phone(sender):
+            logger.warning("Message from a number that is not connected")
+            return sender
+        await self.inbox.add(message.get("id") if signed else None, kind, payload, local_time_from_epoch(message.get("timestamp")))
+        return None
 
-    async def get_user_by_phone(self, phone_number: str) -> Optional[str]:
-        return await self.access.user_by_phone(phone_number)
+    async def reply_to_stranger(self, number: str) -> None:
+        if self._may_reply_to_stranger(number):
+            try:
+                await self.send(number, STRANGER)
+            except Exception:
+                logger.warning("A stranger was not answered")
 
     def _may_reply_to_stranger(self, phone_number: str) -> bool:
         """Anyone can write to the bot and every reply costs money: a few per number and hour."""
@@ -63,125 +86,69 @@ class WhatsAppService:
         stranger_replies[phone_number].append(datetime.now())
         return True
 
-    async def _link_phone(self, from_number: str, code: str) -> None:
-        user = await self.access.link_phone(code, from_number)
-        if user:
-            logger.info("WhatsApp number connected")
-            # Names the account, so nobody is connected to someone else's without noticing.
-            await self.send_whatsapp_reply(
-                from_number,
-                f"¡Hola{', ' + user['name'] if user['name'] else ''}! "
-                f"Tu WhatsApp ya está conectado a la cuenta {user['email']}.\n\n"
-                "Escríbeme tus gastos como te salga: «8,40 farmacia» o «ayer 23 € cena». "
-                "También puedes mandar una nota de voz.",
-            )
-        elif self._may_reply_to_stranger(from_number):
-            await self.send_whatsapp_reply(
-                from_number, "Ese código no vale o ha caducado. Pide otro en la web y envíame el mensaje nuevo."
-            )
+    # What the queue calls ------------------------------------------------------
 
-    async def send_whatsapp_reply(self, to_number: str, message_text: str) -> bool:
-        """Send a reply. Never raises: the expense is already saved at this point."""
+    async def prepare(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        """The payload with the voice note transcribed. It is kept, so a retry does not repeat it."""
+        payload = message["payload"]
+        if message["kind"] != "audio" or "heard" in payload:
+            return payload
+        audio = await self.client.download_media(payload["media"])
         try:
-            await self.client.send_text(to_number, message_text[:MAX_TEXT])
-            logger.info("WhatsApp reply sent")
-            return True
+            async with self._transcribing:
+                heard = await asyncio.to_thread(transcribe_audio_bytes, audio)
+        except ValueError:  # nobody speaks
+            return {**payload, "heard": ""}
+        return {**payload, "heard": heard.text.strip(), "unclear": heard.is_low_confidence}
+
+    async def answer(self, message: Dict[str, Any], db: Any) -> Optional[str]:
+        """
+        Do what the message asks, inside the transaction `db`, and return the reply.
+        Raises if it could not be done: then nothing is saved and it is tried again.
+        """
+        payload = message["payload"]
+        access = AccessService(db)
+        if message["kind"] == "link":
+            return await self._link_phone(access, payload["from"], payload["code"])
+
+        user_id = await access.user_by_phone(payload["from"])
+        if not user_id:  # access was taken away meanwhile
+            return STRANGER
+        sent_on = message["sent_at"].astimezone(APP_TIMEZONE).date()
+        if message["kind"] == "text":
+            return await expense_agent.reply(user_id, payload["text"], sent_on, db=db, message_id=message["id"])
+
+        if not payload["heard"]:
+            return NOT_HEARD
+        reply = await expense_agent.reply(user_id, payload["heard"], sent_on, voice=True, db=db, message_id=message["id"])
+        # Nobody checked the transcription, so the user always sees what was heard.
+        doubt = " No se oía muy bien." if payload["unclear"] else ""
+        return f"{reply}\n\nHe oído: «{shorten(payload['heard'], MAX_HEARD, placeholder='…')}».{doubt}"
+
+    async def _link_phone(self, access: AccessService, number: str, code: str) -> Optional[str]:
+        user = await access.link_phone(code, number)
+        if not user:
+            return WRONG_CODE if self._may_reply_to_stranger(number) else None
+        logger.info("WhatsApp number connected")
+        # Names the account, so nobody is connected to someone else's without noticing.
+        return (
+            f"¡Hola{', ' + user['name'] if user['name'] else ''}! "
+            f"Tu WhatsApp ya está conectado a la cuenta {user['email']}.\n\n"
+            "Escríbeme tus gastos como te salga: «8,40 farmacia» o «ayer 23 € cena». "
+            "También puedes mandar una nota de voz."
+        )
+
+    async def send(self, number: str, text: str) -> None:
+        """Send a message. Raises if Meta does not take it."""
+        try:
+            await self.client.send_text(number, text[:MAX_TEXT])
         except WhatsAppApiError as e:
             if e.is_auth_error:
                 logger.critical("WhatsApp token rejected, the bot cannot reply: %s", e)
             else:
                 logger.error("Failed to send WhatsApp reply: %s", e)
-        except Exception:
-            logger.exception("Failed to send WhatsApp reply")
-        return False
-
-    async def _process_voice_message(
-        self, from_number: str, user_id: str, message: dict, sent_on: date
-    ) -> None:
-        message_type = message.get("type")
-        audio_obj = message.get("audio") or message.get("voice")
-        if not audio_obj:
-            await self.send_whatsapp_reply(
-                from_number, "No he podido abrir la nota de voz. Vuelve a enviarla o escríbeme el gasto."
-            )
-            return
-
-        media_id = audio_obj.get("id")
-        if not media_id:
-            await self.send_whatsapp_reply(
-                from_number, "No he podido abrir la nota de voz. Vuelve a enviarla o escríbeme el gasto."
-            )
-            return
-
-        try:
-            audio_bytes = await self.client.download_media(media_id)
-
-            transcription = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes)
-        except Exception as e:
-            logger.error("Error processing %s message: %s", message_type, e)
-            await self.send_whatsapp_reply(
-                from_number, "No he entendido la nota de voz. Vuelve a enviarla o escríbeme el gasto."
-            )
-            return
-
-        answer = await expense_agent.reply(user_id, transcription.text, sent_on, voice=True)
-        # Nobody checked the transcription, so the user always sees what was heard.
-        doubt = " No se oía muy bien." if transcription.is_low_confidence else ""
-        heard = shorten(transcription.text, MAX_HEARD, placeholder="…")
-        await self.send_whatsapp_reply(from_number, f"{answer}\n\nHe oído: «{heard}».{doubt}")
-
-    async def process_whatsapp_message(self, message: dict):
-        from_number = None
-        try:
-            message_id = message.get("id")
-            from_number = message.get("from")
-            message_type = message.get("type")
-            sent_on = local_date_from_epoch(message.get("timestamp"))
-
-            logger.info("Processing WhatsApp message: id=%s, type=%s", message_id, message_type)
-
-            # Only messages signed by Meta carry an id, and only those prove who is writing.
-            code = link_code_in((message.get("text") or {}).get("body")) if message_id else None
-            if code:
-                await self._link_phone(from_number, code)
-                return
-
-            user_id = await self.get_user_by_phone(from_number)
-            if not user_id:
-                logger.warning("Message from a number that is not connected")
-                if self._may_reply_to_stranger(from_number):
-                    await self.send_whatsapp_reply(
-                        from_number,
-                        "No he guardado este mensaje: tu número no está conectado a Guita.\n\n"
-                        "Si tienes invitación, entra en la web y abre «WhatsApp» en el menú.",
-                    )
-                return
-
-            if message_type == "text":
-                text_object = message.get("text", {})
-                message_text = text_object.get("body", "")
-
-                if not message_text:
-                    logger.warning("Empty message text received")
-                    return
-
-                await self.send_whatsapp_reply(
-                    from_number, await expense_agent.reply(user_id, message_text, sent_on)
-                )
-                return
-
-            if message_type in ("audio", "voice"):
-                await self._process_voice_message(from_number, user_id, message, sent_on)
-                return
-
-            logger.info("Ignoring unsupported message type: %s", message_type)
-
-        except Exception as e:
-            logger.error("Error processing WhatsApp message: %s", e)
-            if from_number:
-                await self.send_whatsapp_reply(
-                    from_number, "Algo ha fallado con ese mensaje. Vuelve a enviármelo en un momento."
-                )
+            raise
+        logger.info("WhatsApp reply sent")
 
 
 whatsapp_service = WhatsAppService()
