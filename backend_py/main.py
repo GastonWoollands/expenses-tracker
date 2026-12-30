@@ -5,7 +5,6 @@ FastAPI backend with Firebase authentication and Neon PostgreSQL database
 
 from fastapi import FastAPI, HTTPException, Depends, status, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 from typing import List, Optional
 import os
@@ -28,13 +27,14 @@ logger = logging.getLogger(__name__)
 
 # Updated imports for Firebase and Neon
 from config.settings import local_now
-from auth.firebase_auth import firebase_auth_service, get_current_user_from_token
+from auth.firebase_auth import get_current_user
 from services.expense_service import ExpenseService
 from services.fixed_expense_service import FixedExpenseService
 from services.llm_service import LLMService
 from services.category_service import category_service
 from models.expense import Expense, ExpenseCreate, ExpenseUpdate, FixedExpense, FixedExpenseCreate, FixedExpenseUpdate
 from models.user import User, UserUpdate
+from routers.account import router as account_router
 from routers.budget import router as budget_router
 from routers.whatsapp import router as whatsapp_router
 from routers.chatbot import router as chatbot_router
@@ -69,15 +69,13 @@ app.add_middleware(
 def preflight(rest_of_path: str):
     return Response(status_code=200)
 
-# Security
-security = HTTPBearer()
-
 # Initialize services
 expense_service = ExpenseService()
 fixed_expense_service = FixedExpenseService()
 llm_service = LLMService()
 
 # Include routers
+app.include_router(account_router)
 app.include_router(budget_router, prefix="/api/v1", tags=["budgets"])
 app.include_router(whatsapp_router)
 app.include_router(chatbot_router)
@@ -113,30 +111,6 @@ async def shutdown_event():
     await neon.close_pool()
     logger.info("Database connection pool closed")
 
-# Updated dependency to get current user
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Verify Firebase token and return user data"""
-    try:
-        token = credentials.credentials
-        if not token:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Token is required",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        
-        user = await get_current_user_from_token(token)
-        return user
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Authentication failed: {type(e).__name__}: {str(e)}")
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Invalid authentication credentials: {str(e)}",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
 # Health check endpoint
 @app.get("/health")
 async def health_check():
@@ -152,27 +126,7 @@ async def verify_token(user: User = Depends(get_current_user)):
 @app.get("/api/v1/users/me", response_model=User)
 async def get_current_user_profile(current_user: User = Depends(get_current_user)):
     """Get current user's profile"""
-    try:
-        profile = await user_service.get_user_profile(current_user.uid)
-        if not profile:
-            raise HTTPException(status_code=404, detail="User profile not found")
-        
-        # Merge with current user data
-        return User(
-            uid=profile["uid"],
-            email=profile.get("email", current_user.email),
-            name=profile.get("name"),
-            surname=profile.get("surname"),
-            phone_number=profile.get("phone_number"),
-            display_name=current_user.display_name,
-            photo_url=current_user.photo_url,
-            email_verified=current_user.email_verified,
-            created_at=profile.get("created_at") or current_user.created_at,
-            last_sign_in=current_user.last_sign_in
-        )
-    except Exception as e:
-        logger.error(f"Failed to get user profile: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return current_user
 
 @app.put("/api/v1/users/me", response_model=User)
 async def update_current_user_profile(
@@ -196,7 +150,8 @@ async def update_current_user_profile(
             photo_url=current_user.photo_url,
             email_verified=current_user.email_verified,
             created_at=updated_profile.get("created_at") or current_user.created_at,
-            last_sign_in=current_user.last_sign_in
+            last_sign_in=current_user.last_sign_in,
+            is_admin=current_user.is_admin
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -243,30 +198,6 @@ async def create_category(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.put("/categories/{category_id}", response_model=dict)
-async def update_category(
-    category_id: str,
-    category_data: dict,
-    current_user: User = Depends(get_current_user)
-):
-    """Update a category (admin only)"""
-    try:
-        category = await category_service.update_category(category_id, category_data)
-        if not category:
-            raise HTTPException(status_code=404, detail="Category not found")
-        
-        return {
-            "id": category.id,
-            "key": category.key,
-            "name": category.name,
-            "description": category.description,
-            "type": category.type,
-            "icon": category.icon
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-# Expense endpoints
 @app.post("/expenses", response_model=Expense)
 async def create_expense(
     expense_data: ExpenseCreate,

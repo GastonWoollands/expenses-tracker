@@ -306,7 +306,9 @@ class FixedExpenseService:
         from `applied_through` whenever it wakes. Returns the number of rows created.
         """
         rows = await self.neon.fetch(
-            "SELECT id FROM fixed_expenses WHERE is_active AND ($1::text IS NULL OR user_id = $1)",
+            "SELECT f.id FROM fixed_expenses f "
+            "JOIN invitations i ON i.user_id = f.user_id AND i.revoked_at IS NULL "
+            "WHERE f.is_active AND ($1::text IS NULL OR f.user_id = $1)",
             user_id,
         )
         created = 0

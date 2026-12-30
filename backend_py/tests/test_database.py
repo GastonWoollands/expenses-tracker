@@ -15,6 +15,7 @@ import pytest
 
 from chatbot.query_spec import QuerySpec, build_query
 from models.expense import ExpenseUpdate
+from services.access_service import AccessService
 from services.budget_service import BudgetService
 from services.expense_service import ExpenseService
 from services.fixed_expense_service import FixedExpenseService
@@ -195,45 +196,156 @@ def test_create_through_the_service():
     run(scenario)
 
 
+DECEMBER = dict(start_date=datetime(2026, 12, 1), end_date=datetime(2026, 12, 31))
+
+
+async def every_read(db, user, expense_id):
+    """The result of every way of reading expenses, as text."""
+    expenses, budgets = service(ExpenseService, db), service(BudgetService, db)
+    out = {
+        "one": await expenses.get_expense(expense_id, user),
+        "list": await expenses.get_user_expenses(user),
+        "summary": await expenses.get_expense_summary(user, 12, 2026),
+        "categories": await expenses.get_category_breakdown(user, **DECEMBER),
+        "trends": await expenses.get_expense_trends(user, **DECEMBER),
+        "patterns": await expenses.get_spending_patterns(user, **DECEMBER),
+        "top": await expenses.get_top_categories_with_trends(user, **DECEMBER),
+        "fixed": await expenses.get_fixed_vs_variable_comparison(user, **DECEMBER),
+        "budgets": await budgets.get_budgets_with_expenses(user, 12, 2026),
+    }
+    for op in ("total", "count", "average", "list", "by_category", "by_month", "budget_status"):
+        spec = QuerySpec(operation=op, date_from=date(2026, 12, 1), date_to=date(2026, 12, 31))
+        sql, args = build_query(spec, user, date(2026, 12, 5))
+        out[op] = [dict(r) for r in await db.fetch(sql, *args)]
+    return {name: str(value) for name, value in out.items()}
+
+
+async def budget(db):
+    await db.execute("INSERT INTO budgets (user_id, category_id, amount, period) VALUES ('u', $1, 50, 'monthly')", db.category)
+
+
 def test_deleted_expense_disappears_from_every_read_and_can_be_restored():
     async def scenario(db):
-        expenses, budgets = service(ExpenseService, db), service(BudgetService, db)
-        day = date(2026, 12, 5)
-        await db.execute("INSERT INTO budgets (user_id, category_id, amount, period) VALUES ('u', $1, 50, 'monthly')", db.category)
-        keep = str(await spend(db, day, 1, "keep", False))
-        gone = str(await spend(db, day, 1000, "gone", False))
+        expenses = service(ExpenseService, db)
+        await budget(db)
+        await spend(db, date(2026, 12, 5), 1, "keep", False)
+        gone = str(await spend(db, date(2026, 12, 5), 1000, "gone", False))
 
-        async def reads():
-            window = dict(start_date=datetime(2026, 12, 1), end_date=datetime(2026, 12, 31))
-            out = {
-                "one": await expenses.get_expense(gone, "u"),
-                "list": await expenses.get_user_expenses("u"),
-                "summary": await expenses.get_expense_summary("u", 12, 2026),
-                "categories": await expenses.get_category_breakdown("u", **window),
-                "trends": await expenses.get_expense_trends("u", **window),
-                "patterns": await expenses.get_spending_patterns("u", **window),
-                "top": await expenses.get_top_categories_with_trends("u", **window),
-                "fixed": await expenses.get_fixed_vs_variable_comparison("u", **window),
-                "budgets": await budgets.get_budgets_with_expenses("u", 12, 2026),
-            }
-            for op in ("total", "count", "average", "list", "by_category", "by_month", "budget_status"):
-                spec = QuerySpec(operation=op, date_from=date(2026, 12, 1), date_to=date(2026, 12, 31))
-                sql, args = build_query(spec, "u", day)
-                out[op] = [dict(r) for r in await db.fetch(sql, *args)]
-            return {name: str(value) for name, value in out.items()}
-
-        both = await reads()
+        both = await every_read(db, "u", gone)
         assert not await expenses.delete_expense(gone, "v")
         assert await expenses.delete_expense(gone, "u")
         assert not await expenses.delete_expense(gone, "u")
         assert await expenses.update_expense(gone, ExpenseUpdate(amount=2), "u") is None
-        after = await reads()
+        after = await every_read(db, "u", gone)
         assert [name for name in both if both[name] == after[name]] == []
         assert "gone" not in str(after) and "keep" in after["list"]
 
         assert await expenses.restore_expense(gone, "v") is None
         assert (await expenses.restore_expense(gone, "u")).id == gone
-        assert await reads() == both
-        assert keep != gone
+        assert await every_read(db, "u", gone) == both
+
+    run(scenario)
+
+
+def test_nobody_reads_or_changes_the_expenses_of_someone_else():
+    async def scenario(db):
+        expenses, fixed = service(ExpenseService, db), service(FixedExpenseService, db)
+        nothing = await every_read(db, "v", "00000000-0000-0000-0000-000000000000")
+        await budget(db)
+        mine = str(await spend(db, date(2026, 12, 5), 1000, "private", False))
+        recurring = str(await template(db))
+        assert await every_read(db, "v", mine) == nothing
+        assert await expenses.update_expense(mine, ExpenseUpdate(amount=2), "v") is None
+        assert await fixed.get_fixed_expenses("v") == []
+        assert not await fixed.delete_fixed_expense(recurring, "v")
+        assert await db.fetchval("SELECT amount FROM active_transactions") == 1000
+
+    run(scenario)
+
+
+def test_existing_user_keeps_access_whatever_way_they_sign_in():
+    async def only_one(db):
+        await db.execute("DELETE FROM users WHERE id = 'v'")
+
+    async def scenario(db):
+        access = AccessService(db)
+        by_password = await access.sign_in("u", "a@example.com", False)
+        by_google = await access.sign_in("another-firebase-id", "A@Example.com", True)
+        assert by_password["id"] == by_google["id"] == "u" and by_password["is_admin"]
+        assert await access.sign_in("another-firebase-id", "a@example.com", False) is None
+        assert not await access.revoke("a@example.com")  # the administrator cannot be locked out
+
+    run(scenario, only_one)
+
+
+def test_migration_does_not_guess_the_administrator_among_several_users():
+    async def scenario(db):
+        assert await db.fetchval("SELECT count(*) FROM invitations WHERE is_admin") == 0
+        assert await db.fetchval("SELECT count(*) FROM invitations") == 2
+
+    run(scenario)
+
+
+def test_only_invited_people_with_a_verified_email_get_in():
+    async def scenario(db):
+        access = AccessService(db)
+        assert await access.sign_in("n", "new@example.com", True, "Ana") is None
+        assert await access.invite(" New@Example.com ")
+        assert not await access.invite("new@example.com")
+        with pytest.raises(ValueError):
+            await access.invite("nope")
+        assert await access.sign_in("x", "new@example.com", False) is None
+        assert await db.fetchval("SELECT count(*) FROM users") == 2
+
+        # The web sends several requests at once on the first visit.
+        users = await asyncio.gather(*(access.sign_in("n", "new@example.com", True, "Ana") for _ in range(4)))
+        assert {(u["id"], u["name"], u["is_admin"]) for u in users} == {("n", "Ana", False)}
+
+    run(scenario)
+
+
+def test_removed_person_loses_everything_but_their_data():
+    async def scenario(db):
+        access, fixed = AccessService(db), service(FixedExpenseService, db)
+        today = datetime.now().date()
+        await db.execute("UPDATE users SET phone_number = '+34600000000' WHERE id = 'u'")
+        await template(db, "daily", None, applied_through=today - timedelta(days=9))
+        await spend(db, date(2026, 12, 5), 7, "kept", False)
+        assert await access.revoke("a@example.com") and not await access.revoke("a@example.com")
+
+        assert await access.sign_in("u", "a@example.com", True) is None
+        assert await access.user_by_phone("34600000000") is None
+        assert await fixed.apply_due(today) == 0
+        assert "a@example.com" not in str(await access.people())
+
+        assert await access.invite("a@example.com")
+        assert (await access.sign_in("u", "a@example.com", True))["id"] == "u"
+        assert await access.user_by_phone("34600000000") == "u"
+        assert await db.fetchval("SELECT description FROM active_transactions") == "kept"
+        assert await fixed.apply_due(today) == 1  # today only, not the days away
+
+    run(scenario)
+
+
+def test_whatsapp_number_belongs_to_whoever_sends_the_code_from_it():
+    async def scenario(db):
+        access = AccessService(db)
+        await db.execute("UPDATE users SET phone_number = '34600000000' WHERE id = 'v'")
+        first, _ = await access.create_link_code("u")
+        code, _ = await access.create_link_code("u")
+        assert await access.link_phone(first, "34600000000") is None
+        assert await access.has_link_code("u") and not await access.has_link_code("v")
+        assert (await access.link_phone(code, "34600000000"))["email"] == "a@example.com"
+        assert not await access.has_link_code("u")
+        assert await access.user_by_phone("34600000000") == "u"
+        assert await db.fetchval("SELECT phone_number FROM users WHERE id = 'v'") is None
+        assert await access.link_phone(code, "34611111111") is None  # single use
+
+        code, _ = await access.create_link_code("u")
+        await db.execute("UPDATE whatsapp_link_codes SET expires_at = NOW()")
+        assert await access.link_phone(code, "34611111111") is None
+        code, _ = await access.create_link_code("u")
+        await access.revoke("a@example.com")
+        assert await access.link_phone(code, "34611111111") is None
 
     run(scenario)

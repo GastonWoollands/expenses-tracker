@@ -3,21 +3,14 @@ Budget router for API endpoints
 """
 
 from fastapi import APIRouter, HTTPException, Depends, status, Query
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from typing import List, Optional
 from models.budget import Budget, BudgetCreate, BudgetUpdate
 from models.user import User
 from services.budget_service import BudgetService
-from auth.firebase_auth import get_current_user_from_token
+from auth.firebase_auth import get_current_user
 
 router = APIRouter()
 budget_service = BudgetService()
-security = HTTPBearer()
-
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    """Get current user from Firebase token"""
-    token = credentials.credentials
-    return await get_current_user_from_token(token)
 
 @router.get("/budgets", response_model=List[Budget])
 async def get_budgets(current_user: User = Depends(get_current_user)):

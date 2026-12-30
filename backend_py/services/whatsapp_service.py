@@ -5,10 +5,10 @@ WhatsApp service for processing WhatsApp messages and saving expenses
 import asyncio
 import logging
 from datetime import date, datetime, timedelta
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List
 from collections import defaultdict
 
-from database.neon_client import get_neon
+from services.access_service import AccessService, link_code_in
 from services.expense_service import ExpenseService
 from models.expense import ExpenseCreate
 from config.settings import DEFAULT_CURRENCY, local_date_from_epoch
@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 processed_messages = set()
 message_timestamps = defaultdict(list)
 
+MAX_STRANGER_REPLIES = 5
+stranger_replies: Dict[str, List[datetime]] = defaultdict(list)
+
 
 def parse_expense_date(value: Any, fallback: date) -> date:
     """Date given by the model, or `fallback` if it is missing or does not exist."""
@@ -43,13 +46,7 @@ class WhatsAppService:
     def __init__(self):
         self.expense_service = ExpenseService()
         self.client = WhatsAppClient()
-        self._neon = None
-
-    @property
-    def neon(self):
-        if self._neon is None:
-            self._neon = get_neon()
-        return self._neon
+        self.access = AccessService()
 
     def is_message_processed(self, message_id: str) -> bool:
         return message_id in processed_messages
@@ -67,28 +64,36 @@ class WhatsAppService:
                     processed_messages.remove(msg_id)
 
     async def get_user_by_phone(self, phone_number: str) -> Optional[str]:
-        try:
-            normalized_phone = phone_number.replace("+", "").replace(" ", "").replace("-", "")
+        return await self.access.user_by_phone(phone_number)
 
-            user = await self.neon.fetchrow(
-                "SELECT id FROM users WHERE phone_number = $1",
-                normalized_phone,
+    def _may_reply_to_stranger(self, phone_number: str) -> bool:
+        """Anyone can write to the bot and every reply costs money: a few per number and hour."""
+        since = datetime.now() - timedelta(hours=1)
+        for number, times in list(stranger_replies.items()):
+            stranger_replies[number] = [t for t in times if t > since]
+            if not stranger_replies[number]:
+                del stranger_replies[number]
+        if len(stranger_replies[phone_number]) >= MAX_STRANGER_REPLIES:
+            return False
+        stranger_replies[phone_number].append(datetime.now())
+        return True
+
+    async def _link_phone(self, from_number: str, code: str) -> None:
+        user = await self.access.link_phone(code, from_number)
+        if user:
+            logger.info("WhatsApp number connected")
+            # Names the account, so nobody is connected to someone else's without noticing.
+            await self.send_whatsapp_reply(
+                from_number,
+                f"¡Hola{', ' + user['name'] if user['name'] else ''}! "
+                f"Tu WhatsApp ya está conectado a la cuenta {user['email']}.\n\n"
+                "Escríbeme tus gastos como te salga: «8,40 farmacia» o «ayer 23 € cena». "
+                "También puedes mandar una nota de voz.",
             )
-            if user:
-                return str(user["id"])
-
-            user = await self.neon.fetchrow(
-                "SELECT id FROM users WHERE phone_number = $1",
-                f"+{normalized_phone}",
+        elif self._may_reply_to_stranger(from_number):
+            await self.send_whatsapp_reply(
+                from_number, "Ese código no vale o ha caducado. Pide otro en la web y envíame el mensaje nuevo."
             )
-            if user:
-                return str(user["id"])
-
-            logger.warning("Message from an unregistered phone number")
-            return None
-        except Exception as e:
-            logger.error("Error looking up user by phone: %s", e)
-            return None
 
     async def classify_expense(self, text: str, today: date) -> Dict[str, Any]:
         try:
@@ -206,7 +211,6 @@ class WhatsAppService:
             normalized_text = await asyncio.to_thread(
                 normalize_expense_transcription, transcription.text
             )
-            logger.info("Voice transcription: raw=%r normalized=%r", transcription.text, normalized_text)
 
             from chatbot.service import get_chatbot_service
 
@@ -260,7 +264,6 @@ class WhatsAppService:
             await self.send_whatsapp_reply(from_number, chatbot_response.answer)
             return
 
-        logger.info("Classifying expense text: %s", message_text)
         result = await self.classify_expense(message_text, sent_on)
 
         if not result or result.get("category") is None:
@@ -291,7 +294,6 @@ class WhatsAppService:
 
         try:
             await self.save_expense_to_neon(user_id, category, amount, spent_on, description)
-            logger.info("Expense saved: %s - %s - %s - %s", category, amount, spent_on, description)
 
             amount_str = f"{float(amount):.2f}"
             desc = (description or "-").strip()
@@ -321,12 +323,21 @@ class WhatsAppService:
 
             logger.info("Processing WhatsApp message: id=%s, type=%s", message_id, message_type)
 
+            # Only messages signed by Meta carry an id, and only those prove who is writing.
+            code = link_code_in((message.get("text") or {}).get("body")) if message_id else None
+            if code:
+                await self._link_phone(from_number, code)
+                return
+
             user_id = await self.get_user_by_phone(from_number)
             if not user_id:
-                await self.send_whatsapp_reply(
-                    from_number,
-                    "Sorry, your phone number is not registered. Please register first.",
-                )
+                logger.warning("Message from a number that is not connected")
+                if self._may_reply_to_stranger(from_number):
+                    await self.send_whatsapp_reply(
+                        from_number,
+                        "No he guardado este mensaje: tu número no está conectado a Guita.\n\n"
+                        "Si tienes invitación, entra en la web y pulsa «Conectar WhatsApp».",
+                    )
                 return
 
             if message_type == "text":
@@ -344,7 +355,6 @@ class WhatsAppService:
                     )
                     return
 
-                logger.info("Message text: %s", message_text)
                 await self._process_expense_text(from_number, user_id, message_text, sent_on)
                 return
 

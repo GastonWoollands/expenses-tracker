@@ -92,38 +92,6 @@ class CategoryService:
             return Category(dict(result))
         raise Exception("Failed to create category")
     
-    async def update_category(self, category_id: str, category_data: Dict[str, Any]) -> Optional[Category]:
-        """Update a category"""
-        updates = []
-        values = []
-        param_index = 1
-        
-        if "name" in category_data:
-            updates.append(f"name = ${param_index}")
-            values.append(category_data["name"])
-            param_index += 1
-        
-        if "icon" in category_data:
-            updates.append(f"icon = ${param_index}")
-            values.append(category_data["icon"])
-            param_index += 1
-        
-        if not updates:
-            return await self.get_category_by_id(category_id)
-        
-        values.append(category_id)
-        query = f"""
-            UPDATE categories
-            SET {', '.join(updates)}
-            WHERE id = ${param_index}
-            RETURNING *
-        """
-        
-        result = await self.neon.fetchrow(query, *values)
-        if result:
-            return Category(dict(result))
-        return None
-    
     async def initialize_default_categories(self):
         """Initialize default categories from config"""
         try:

@@ -18,6 +18,7 @@ class User(BaseModel):
     email_verified: bool = Field(default=False, description="Whether email is verified")
     created_at: datetime = Field(..., description="When the user was created")
     last_sign_in: Optional[datetime] = Field(None, description="Last sign in time")
+    is_admin: bool = Field(default=False, description="Whether they manage who has access")
 
 class UserProfile(BaseModel):
     """Extended user profile model"""
@@ -32,11 +33,10 @@ class UserProfile(BaseModel):
     total_expenses_count: int = Field(default=0, description="Total number of expenses")
 
 class UserUpdate(BaseModel):
-    """User update model for profile updates"""
+    """Profile fields the user may write. The email comes from their sign-in and the
+    phone number from WhatsApp, because typing them proves nothing."""
     name: Optional[str] = Field(None, description="User first name")
     surname: Optional[str] = Field(None, description="User last name")
-    phone_number: Optional[str] = Field(None, description="User phone number (unique)")
-    email: Optional[str] = Field(None, description="User email")
 
 class UserPreferences(BaseModel):
     """User preferences model"""

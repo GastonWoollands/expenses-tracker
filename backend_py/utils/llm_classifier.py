@@ -130,8 +130,6 @@ def classify_expense(text: str, today: date) -> Dict[str, Any]:
         if response.content is None:
             return {"category": "Uncategorized", "amount": None, "datetime": None, "description": None}
         
-        logger.info(f"LLM Response: {response.content}")
-        
         return _extract_json(response.content.strip())
     
     except Exception as e:

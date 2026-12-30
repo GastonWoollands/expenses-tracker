@@ -55,7 +55,6 @@ def normalize_expense_transcription(raw_text: str) -> str:
         if not normalized:
             return text
 
-        logger.info("Transcription normalized: raw=%r normalized=%r", text[:120], normalized[:120])
         return normalized
     except Exception as e:
         logger.warning("Transcription normalization failed, using raw text: %s", e)
