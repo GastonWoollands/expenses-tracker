@@ -14,7 +14,7 @@ import asyncpg
 import pytest
 
 from agent.query_spec import QuerySpec, build_query
-from models.expense import ExpenseUpdate
+from models.expense import ExpenseCreate, ExpenseUpdate, FixedExpenseCreate
 from services.access_service import AccessService
 from services.budget_service import BudgetService
 from services.expense_service import ExpenseService
@@ -243,6 +243,56 @@ def test_deleted_expense_disappears_from_every_read_and_can_be_restored():
         assert await expenses.restore_expense(gone, "v") is None
         assert (await expenses.restore_expense(gone, "u")).id == gone
         assert await every_read(db, "u", gone) == both
+
+    run(scenario)
+
+
+def test_the_list_of_recurring_expenses_says_what_is_still_to_come():
+    async def scenario(db):
+        fixed, today = service(FixedExpenseService, db), datetime.now().date()
+        await template(db, "daily", None, applied_through=today)
+        (row,) = await fixed.get_fixed_expenses("u")
+        assert row["next_due"] == today + timedelta(days=1)
+        assert all(today < day and day.month == today.month for day in row["due_this_month"])
+
+    run(scenario)
+
+
+def test_an_expense_that_repeats_is_written_once_for_each_day_since_the_first():
+    async def scenario(db):
+        fixed, expenses, today = service(FixedExpenseService, db), service(ExpenseService, db), datetime.now().date()
+
+        async def save(interval, first, name):
+            data = FixedExpenseCreate(category="Food", amount=9, description=name, fixed_interval=interval, starts_on=first)
+            created = await fixed.create_fixed_expense(data.dict(), "u")
+            await fixed.apply_due(today, "u")
+            days = await db.fetch("SELECT occurred_at::date AS day FROM active_transactions WHERE description = $1 ORDER BY 1", name)
+            return created, [row["day"] for row in days]
+
+        assert (await save("monthly", today, "today"))[1] == [today]
+        assert (await save("yearly", today, "every year"))[1] == [today]
+        assert (await save("monthly", today + timedelta(days=3), "later"))[1] == []
+        assert len((await save("monthly", today.replace(day=1) - timedelta(days=1), "last month"))[1]) in (1, 2)
+
+        # An expense already written becomes the first of the series, not a second one.
+        day = datetime.combine(today, datetime.min.time())
+        await expenses.create_expense(ExpenseCreate(date=day, amount=9, category="Food", description="mine"), "u")
+        created, days = await save("monthly", today, "mine")
+        assert days == [today]
+
+        # The same when it was filed under another category of the same name, as the shared ones can be.
+        shared = await db.fetchval("INSERT INTO categories (name, type) VALUES ('Food', 'expense') RETURNING id")
+        old = await expenses.create_expense(ExpenseCreate(date=day, amount=9, category="Food", description="shared"), "u")
+        await db.execute("UPDATE transactions SET category_id = $1 WHERE id = $2", shared, old.id)
+        await expenses.update_expense(old.id, ExpenseUpdate(category="Food"), "u")
+        assert (await save("monthly", today, "shared"))[1] == [today]
+
+        with pytest.raises(ValueError):
+            await save("monthly", today - timedelta(days=400), "typo in the year")
+        with pytest.raises(ValueError):
+            await fixed.update_fixed_expense(created["id"], {"fixed_interval": "weekly", "day_of_week": None}, "u")
+        changed = await fixed.update_fixed_expense(created["id"], {"fixed_interval": "yearly", "month": 4, "day_of_month": 9}, "u")
+        assert (changed["fixed_interval"], changed["month"], changed["day_of_month"]) == ("yearly", 4, 9)
 
     run(scenario)
 
