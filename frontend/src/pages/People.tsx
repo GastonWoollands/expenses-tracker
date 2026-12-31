@@ -66,7 +66,7 @@ const People: React.FC = () => {
   };
 
   return (
-    <div className="guita" lang="es">
+    <div className="g-screen">
       <div className="g-page">
         <header>
           <Brand />
@@ -93,7 +93,7 @@ const People: React.FC = () => {
 
           {people && (
             <div className="g-card" style={{ padding: '8px 12px' }}>
-              <table className="g-table" role="table">
+              <table className="g-table g-stack g-people" role="table">
                 <thead role="rowgroup">
                   <tr role="row">
                     <th scope="col" role="columnheader">Persona</th>

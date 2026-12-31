@@ -1,16 +1,15 @@
 {
   "name": "Guita",
   "short_name": "Guita",
-  "description": "Guita - Track and manage your expenses",
+  "description": "Apunta tus gastos por WhatsApp y mira en qué se va el mes",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#f8fafc",
-  "theme_color": "#f8fafc",
+  "background_color": "#151816",
+  "theme_color": "#151816",
   "prefer_related_applications": false,
-  "orientation": "portrait-primary",
   "categories": ["finance", "productivity", "utilities"],
-  "lang": "en",
+  "lang": "es",
   "dir": "ltr",
   "icons": [
     {
@@ -41,10 +40,10 @@
   "screenshots": [],
   "shortcuts": [
     {
-      "name": "Add Expense",
-      "short_name": "Add",
-      "description": "Quickly add a new expense",
-      "url": "/expenses?action=add",
+      "name": "Añadir gasto",
+      "short_name": "Añadir",
+      "description": "Apuntar un gasto",
+      "url": "/expenses",
       "icons": [
         {
           "src": "/logo.png",
@@ -54,9 +53,9 @@
       ]
     },
     {
-      "name": "Dashboard",
-      "short_name": "Dashboard",
-      "description": "View your expense dashboard",
+      "name": "Inicio",
+      "short_name": "Inicio",
+      "description": "Cómo va el mes",
       "url": "/dashboard",
       "icons": [
         {

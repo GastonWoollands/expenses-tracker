@@ -18,7 +18,7 @@ export const Brand: React.FC = () => (
 export const Step: React.FC<{ title: string; children?: React.ReactNode; actions: React.ReactNode }> = ({
   title, children, actions,
 }) => (
-  <div className="guita" lang="es">
+  <div className="g-screen">
     <div className="g-step">
       <Brand />
       <main>

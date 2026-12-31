@@ -37,21 +37,6 @@ export interface ExpenseUpdate {
   is_fixed?: boolean;
 }
 
-export interface ExpenseSummary {
-  total_amount: number;
-  total_count: number;
-  average_amount: number;
-  period: string;
-  category_breakdown: Record<string, { amount: number; count: number }>;
-}
-
-export interface CategoryBreakdown {
-  category: string;
-  amount: number;
-  count: number;
-  percentage: number;
-}
-
 export interface FixedExpense {
   id: string;
   user_id: string;
@@ -65,23 +50,34 @@ export interface FixedExpense {
   currency: string;
   created_at: string;
   updated_at?: string;
+  fixed_interval?: 'daily' | 'weekly' | 'monthly' | 'yearly';
+  day_of_week?: number | null;
+  /** Only in yearly ones. */
+  month?: number | null;
+  /** Missing while the server is older than this web. */
+  next_due?: string | null;
+  due_this_month?: string[];
 }
 
+export type Repeat = 'monthly' | 'yearly';
+
+/** The server takes the day and the month from `starts_on`, and records the days gone by since. */
 export interface FixedExpenseCreate {
   category: string;
   amount: number;
   description: string;
-  day_of_month: number;
+  fixed_interval: Repeat;
+  starts_on: string;
   currency?: string;
-  is_active?: boolean;
 }
 
 export interface FixedExpenseUpdate {
   category?: string;
   amount?: number;
   description?: string;
+  fixed_interval?: Repeat;
   day_of_month?: number;
-  currency?: string;
+  month?: number;
   is_active?: boolean;
 }
 
@@ -163,7 +159,7 @@ class ApiService {
   }
 
   // Authentication
-  async verifyToken(): Promise<{ valid: boolean; user: any }> {
+  async verifyToken(): Promise<{ valid: boolean; user: unknown }> {
     return this.request('/auth/verify');
   }
 
@@ -220,137 +216,13 @@ class ApiService {
     }
   }
 
-  // Analytics
-  async getExpenseSummary(month?: number, year?: number): Promise<ExpenseSummary> {
-    const params = new URLSearchParams();
-    if (month) params.append('month', month.toString());
-    if (year) params.append('year', year.toString());
-    
-    return this.request(`/analytics/summary?${params.toString()}`);
+  async restoreExpense(id: string): Promise<Expense> {
+    return this.request(`/expenses/${id}/restore`, { method: 'POST' });
   }
 
   // Analytics - Trends
-  async getExpenseTrends(
-    startDate?: string,
-    endDate?: string,
-    expenseType?: 'fixed' | 'variable',
-    categories?: string[],
-    minAmount?: number,
-    maxAmount?: number
-  ): Promise<Array<{ month: string; total_amount: number; count: number }>> {
-    const params = new URLSearchParams();
-    if (startDate) params.append('start_date', startDate);
-    if (endDate) params.append('end_date', endDate);
-    if (expenseType) params.append('expense_type', expenseType);
-    if (categories && categories.length > 0) params.append('categories', categories.join(','));
-    if (minAmount !== undefined) params.append('min_amount', minAmount.toString());
-    if (maxAmount !== undefined) params.append('max_amount', maxAmount.toString());
-    
-    return this.request(`/analytics/trends?${params.toString()}`);
-  }
-
-  // Analytics - Patterns
-  async getSpendingPatterns(
-    startDate?: string,
-    endDate?: string,
-    expenseType?: 'fixed' | 'variable',
-    categories?: string[],
-    minAmount?: number,
-    maxAmount?: number
-  ): Promise<{
-    day_of_week: Array<{
-      day: string;
-      day_index: number;
-      total_amount: number;
-      count: number;
-      average: number;
-    }>;
-    time_of_month: Array<{
-      period: string;
-      total_amount: number;
-      count: number;
-      average: number;
-    }>;
-  }> {
-    const params = new URLSearchParams();
-    if (startDate) params.append('start_date', startDate);
-    if (endDate) params.append('end_date', endDate);
-    if (expenseType) params.append('expense_type', expenseType);
-    if (categories && categories.length > 0) params.append('categories', categories.join(','));
-    if (minAmount !== undefined) params.append('min_amount', minAmount.toString());
-    if (maxAmount !== undefined) params.append('max_amount', maxAmount.toString());
-    
-    return this.request(`/analytics/patterns?${params.toString()}`);
-  }
-
-  // Analytics - Top Categories with Trends
-  async getTopCategoriesWithTrends(
-    startDate?: string,
-    endDate?: string,
-    expenseType?: 'fixed' | 'variable',
-    categories?: string[],
-    minAmount?: number,
-    maxAmount?: number,
-    limit: number = 10
-  ): Promise<Array<{
-    category: string;
-    current_amount: number;
-    previous_amount: number;
-    count: number;
-    trend_percentage: number;
-    trend_direction: 'up' | 'down' | 'stable';
-  }>> {
-    const params = new URLSearchParams();
-    if (startDate) params.append('start_date', startDate);
-    if (endDate) params.append('end_date', endDate);
-    if (expenseType) params.append('expense_type', expenseType);
-    if (categories && categories.length > 0) params.append('categories', categories.join(','));
-    if (minAmount !== undefined) params.append('min_amount', minAmount.toString());
-    if (maxAmount !== undefined) params.append('max_amount', maxAmount.toString());
-    params.append('limit', limit.toString());
-    
-    return this.request(`/analytics/top-categories?${params.toString()}`);
-  }
-
-  // Analytics - Category Breakdown (updated to accept filters)
-  async getCategoryBreakdown(
-    startDate?: string,
-    endDate?: string,
-    expenseType?: 'fixed' | 'variable',
-    categories?: string[],
-    minAmount?: number,
-    maxAmount?: number
-  ): Promise<CategoryBreakdown[]> {
-    const params = new URLSearchParams();
-    if (startDate) params.append('start_date', startDate);
-    if (endDate) params.append('end_date', endDate);
-    if (expenseType) params.append('expense_type', expenseType);
-    if (categories && categories.length > 0) params.append('categories', categories.join(','));
-    if (minAmount !== undefined) params.append('min_amount', minAmount.toString());
-    if (maxAmount !== undefined) params.append('max_amount', maxAmount.toString());
-    
-    return this.request(`/analytics/categories?${params.toString()}`);
-  }
-
-  // Analytics - Fixed vs Variable Comparison
-  async getFixedVsVariableComparison(
-    startDate?: string,
-    endDate?: string,
-    categories?: string[],
-    minAmount?: number,
-    maxAmount?: number
-  ): Promise<{
-    fixed: { amount: number; count: number; percentage: number };
-    variable: { amount: number; count: number; percentage: number };
-  }> {
-    const params = new URLSearchParams();
-    if (startDate) params.append('start_date', startDate);
-    if (endDate) params.append('end_date', endDate);
-    if (categories && categories.length > 0) params.append('categories', categories.join(','));
-    if (minAmount !== undefined) params.append('min_amount', minAmount.toString());
-    if (maxAmount !== undefined) params.append('max_amount', maxAmount.toString());
-    
-    return this.request(`/analytics/fixed-vs-variable?${params.toString()}`);
+  async getExpenseTrends(startDate: string, endDate: string): Promise<Array<{ month: string; total_amount: number; count: number }>> {
+    return this.request(`/analytics/trends?${new URLSearchParams({ start_date: startDate, end_date: endDate })}`);
   }
 
   // Fixed Expenses
@@ -446,7 +318,7 @@ class ApiService {
     answer: string;
     intent: string;
     should_log_expense: boolean;
-    data?: Array<Record<string, any>>;
+    data?: Array<Record<string, unknown>>;
     error?: string;
   }> {
     return this.request('/api/v1/chatbot/query', {

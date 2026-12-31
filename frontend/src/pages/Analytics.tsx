@@ -1,162 +1,130 @@
-/**
- * Analytics: spending insights — dot plots + tables, aligned with app theme
- */
-
-import React, { useState, useMemo } from 'react';
+import React, { useState } from 'react';
+import { ChevronLeft } from 'lucide-react';
 import { Link } from 'react-router-dom';
-import { Heading, MetricCard, Card, ResponsiveContainer } from '../components';
-import FilterBar from '../components/ui/FilterBar';
-import SpendingTrendChart from '../components/ui/SpendingTrendChart';
-import CategoryChart from '../components/ui/CategoryChart';
-import TopCategoriesChart from '../components/ui/TopCategoriesChart';
-import FixedVsVariableChart from '../components/ui/FixedVsVariableChart';
-import { useAnalyticsData } from '../hooks/useAnalyticsData';
-import { useExpenses } from '../hooks/useDashboardData';
-import { filterExpenses, type FilterOptions } from '../utils/analytics';
-import { formatCurrency } from '../utils/formatters';
-import { startOfMonth, endOfMonth } from 'date-fns';
-import { LayoutDashboard } from 'lucide-react';
+import { Failed, Loading } from '../components/Status';
+import { analyse } from '../data/analysis';
+import { useYearExpenses } from '../data/queries';
+import { capital, currentMonth, formatRound, monthName, shortMonth } from '../utils/formatters';
 
 const Analytics: React.FC = () => {
-  const now = new Date();
-  const [filters, setFilters] = useState<FilterOptions>({
-    expenseType: 'all',
-    startDate: startOfMonth(now),
-    endDate: endOfMonth(now),
-  });
+  const { data, isError, refetch } = useYearExpenses();
+  const [count, setCount] = useState(12);
+  const [category, setCategory] = useState<string | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
 
-  const { data: analyticsData, loading: analyticsLoading, error: analyticsError } = useAnalyticsData(filters);
-  const { expenses: allExpenses, loading: expensesLoading } = useExpenses();
+  if (isError && !data) return <Failed what="el análisis" retry={refetch} />;
+  if (!data) return <Loading blocks={[60, 420, 200]} />;
 
-  const filteredExpenses = useMemo(() => {
-    if (!allExpenses || allExpenses.length === 0) return [];
-    return filterExpenses(allExpenses, filters);
-  }, [allExpenses, filters]);
+  const month = currentMonth();
+  const { months, complete, all, categories, fixed, places } = analyse(data, month, count);
+  const chosen = categories.find((c) => c.key === category);
+  const series = chosen ?? all;
+  const highest = complete.reduce((best, i) => (series.totals[i] > series.totals[best] ? i : best), complete[0] ?? count - 1);
+  const same = complete.every((i) => Math.round(series.totals[i]) === Math.round(series.totals[highest]));
+  const selected = picked && months.includes(picked) ? months.indexOf(picked) : highest;
+  const top = Math.max(...series.totals, 1);
+  const variable = all.mean - fixed.mean;
+  const perMonth = complete.length ? 'al mes' : 'este mes';
 
-  const summaryMetrics = useMemo(() => {
-    const total = filteredExpenses.reduce((sum, exp) => sum + exp.amount, 0);
-    const count = filteredExpenses.length;
-    const average = count > 0 ? total / count : 0;
-    const previousTotal = 0;
-    const trend = previousTotal > 0 ? ((total - previousTotal) / previousTotal) * 100 : 0;
-    return { total, count, average, trend };
-  }, [filteredExpenses]);
-
-  const loading = analyticsLoading || expensesLoading;
+  const pickCategory = (key: string | null) => { setCategory(key === category ? null : key); setPicked(null); };
 
   return (
-    <ResponsiveContainer maxWidth="xl">
-      <div className="space-y-10 pb-8">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div>
-            <Heading level={2}>Analytics</Heading>
-            <p className="mt-2 max-w-xl text-sm font-light text-fg-muted">
-              See how spending is distributed, how fixed compares to variable, and how top categories move vs the last period.
-            </p>
-          </div>
-          <Link
-            to="/dashboard"
-            className="inline-flex shrink-0 items-center gap-2 self-start rounded-[var(--radius-control)] border border-border bg-surface-raised px-4 py-2.5 text-sm font-medium text-fg shadow-[var(--shadow-card)] transition-colors hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
-          >
-            <LayoutDashboard className="h-4 w-4 shrink-0 text-fg-muted" aria-hidden />
-            Dashboard
-          </Link>
+    <>
+      <Link to="/account" className="g-back"><ChevronLeft size={18} aria-hidden />Cuenta</Link>
+      <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+        <div>
+          <h1 className="g-title">{complete.length ? `Gastas unos ${formatRound(all.mean)} al mes` : `Llevas ${formatRound(all.mean)} este mes`}</h1>
+          <p className="g-muted m-0 pt-1">{complete.length ? `Sin contar ${monthName(month)}, que no ha terminado` : 'La media saldrá cuando termine tu primer mes'}</p>
         </div>
+        <div role="group" aria-label="Periodo" className="flex gap-2">
+          {[6, 12].map((n) => <button key={n} type="button" className="g-chip" aria-pressed={count === n} onClick={() => { setCount(n); setPicked(null); }}>{n} meses</button>)}
+        </div>
+      </div>
 
-        {!analyticsLoading && (
-          <section className="space-y-3">
+      <div className="g-row">
+        <section className="g-card g-main">
+          <div className="flex min-h-12 items-center justify-between gap-3">
             <div>
-              <h3 className="text-base font-semibold text-fg">Spending trend</h3>
-              <p className="mt-1 text-sm font-light text-fg-muted">Last six months (not affected by filters below).</p>
+              <h2 className="g-heading">
+                {chosen ? `${chosen.name}: ${formatRound(chosen.mean)} ${perMonth}` : complete.length > 1 ? `El mes más caro fue ${monthName(months[highest])}` : 'Mes a mes'}
+              </h2>
+              <p className="g-muted m-0">
+                {complete.length < 2 ? 'Con más meses podrás comparar'
+                  : same ? 'Igual todos los meses'
+                    : chosen ? `El más alto, ${monthName(months[highest])}` : `${formatRound(series.totals[highest] - series.mean)} por encima de la media`}
+              </p>
             </div>
-            <Card>
-              <SpendingTrendChart data={analyticsData.trends} />
-            </Card>
-          </section>
-        )}
-
-        <FilterBar filters={filters} onFiltersChange={setFilters} />
-
-        {analyticsError && (
-          <div className="rounded-[var(--radius-card)] border border-red-200 bg-red-50/80 px-4 py-3 dark:border-red-800/60 dark:bg-red-950/30">
-            <p className="text-sm text-red-800 dark:text-red-200">{analyticsError}</p>
+            {chosen && <button type="button" className="g-button shrink-0" onClick={() => pickCategory(null)}>Ver todo</button>}
           </div>
-        )}
-
-        {!loading && (
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-            <MetricCard title="Total spending" value={formatCurrency(summaryMetrics.total)} />
-            <MetricCard title="Transactions" value={summaryMetrics.count.toString()} />
-            <MetricCard title="Average amount" value={formatCurrency(summaryMetrics.average)} />
-            <MetricCard
-              title="Largest category"
-              value={
-                analyticsData.categoryBreakdown.length > 0 ? analyticsData.categoryBreakdown[0].category : '—'
-              }
-            />
-          </div>
-        )}
-
-        {loading ? (
-          <div className="grid grid-cols-1 gap-8 lg:grid-cols-2">
-            {[1, 2, 3].map((i) => (
-              <div key={i} className="animate-pulse rounded-[var(--radius-card)] border border-border p-4">
-                <div className="mb-4 h-5 w-40 rounded bg-surface-muted" />
-                <div className="h-4 w-full max-w-md rounded bg-surface-muted" />
-                <div className="mt-6 h-48 rounded bg-surface-muted" />
-              </div>
+          <div className="g-bars">
+            {complete.length > 1 && <div className="g-mean" style={{ bottom: `calc(var(--names) + (100% - var(--names)) * ${series.mean / top})` }} />}
+            {months.map((m, i) => (
+              <button
+                key={m} type="button" aria-pressed={i === selected} title={`${capital(monthName(m))}: ${formatRound(series.totals[i])}`} onClick={() => setPicked(m)}
+              >
+                <span className="sr-only">{capital(monthName(m))}: {formatRound(series.totals[i])}</span>
+                <span aria-hidden="true" className="g-column">
+                  <i data-now={m === month} style={{ height: `${(series.totals[i] / top) * 100}%` }}>{i === selected && <b>{formatRound(series.totals[i])}</b>}</i>
+                </span>
+                <span aria-hidden="true">{count > 6 ? capital(shortMonth(m)).charAt(0) : shortMonth(m)}</span>
+              </button>
             ))}
           </div>
-        ) : (
-          <div className="flex flex-col gap-10">
-            <section className="space-y-3">
-              <div>
-                <h3 className="text-base font-semibold text-fg">Category breakdown</h3>
-                <p className="mt-1 text-sm font-light text-fg-muted">
-                  Ranked by amount in your filtered date range. Table matches the chart.
-                </p>
-              </div>
-              <Card>
-                <CategoryChart data={analyticsData.categoryBreakdown} />
-              </Card>
-            </section>
-
-            <section className="space-y-3">
-              <div>
-                <h3 className="text-base font-semibold text-fg">Fixed vs variable</h3>
-                <p className="mt-1 text-sm font-light text-fg-muted">
-                  Scheduled vs flexible spending for the same filters.
-                </p>
-              </div>
-              <Card>
-                <FixedVsVariableChart data={analyticsData.fixedVsVariable} />
-              </Card>
-            </section>
-
-            <section className="space-y-3">
-              <div>
-                <h3 className="text-base font-semibold text-fg">Top categories and trends</h3>
-                <p className="mt-1 text-sm font-light text-fg-muted">
-                  Compared to the previous period of the same length.
-                </p>
-              </div>
-              <Card>
-                <TopCategoriesChart data={analyticsData.topCategories} />
-              </Card>
-            </section>
+          <div className="g-key pt-3">
+            <span>Toca un mes para ver su importe</span>
+            {complete.length > 1 && <span><i className="h-0! rounded-none! border-0 border-t-[1.5px] border-dashed border-muted bg-transparent!" />Media</span>}
+            <span><i className="size-2.5! rounded-[3px]!" />{capital(monthName(month))}, hasta hoy</span>
           </div>
-        )}
+        </section>
 
-        {!loading && filteredExpenses.length === 0 && (
-          <div className="rounded-[var(--radius-card)] border border-border bg-surface-raised py-14 text-center shadow-[var(--shadow-card)]">
-            <p className="text-base font-light text-fg">No expenses in this range</p>
-            <p className="mt-2 text-sm font-light text-fg-muted">
-              Widen the dates or clear filters, or add expenses to see analytics.
-            </p>
+        <section className="g-card g-side">
+          <h2 className="g-heading">En qué se va{complete.length > 0 && ', de media al mes'}</h2>
+          <p className="g-muted m-0 pb-2">{categories.length ? 'Toca una categoría para ver sus meses' : 'Aún no hay gastos en estos meses.'}</p>
+          <div className="-mx-2.5">
+            {categories.map((c) => (
+              <button key={c.key} type="button" className="g-share" aria-pressed={c.key === category} onClick={() => pickCategory(c.key)}>
+                <span className="flex justify-between gap-3">
+                  <span className="font-medium">{c.name}</span>
+                  <span className="g-money"><strong className="font-semibold">{formatRound(c.mean)}</strong> <span className="g-muted">{Math.round((c.mean / all.mean) * 100)} %</span></span>
+                </span>
+                <i aria-hidden="true" style={{ width: `${(c.mean / Math.max(...categories.map((x) => x.mean))) * 100}%` }} />
+              </button>
+            ))}
           </div>
-        )}
+        </section>
       </div>
-    </ResponsiveContainer>
+
+      {categories.length > 0 && (
+        <div className="g-row items-start">
+          <section className="g-card flex-[1_1_min(420px,100%)]">
+            <h2 className="g-heading">{fixed.mean > 0 ? `${formatRound(fixed.mean)} ${perMonth} ya están comprometidos` : 'Todo lo decides tú'}</h2>
+            <p className="g-muted m-0 pb-3.5">Gastos fijos frente a lo que decides cada mes</p>
+            <div aria-hidden="true" className="flex h-7 gap-0.5">
+              {fixed.mean > 0 && <div className="rounded-[4px] bg-bar" style={{ flex: `${fixed.mean} 1 0` }} />}
+              {variable > 0 && <div className="rounded-[4px] bg-bar-track" style={{ flex: `${variable} 1 0` }} />}
+            </div>
+            <div className="g-key pt-2.5">
+              <span><i className="size-2.5! rounded-[3px]!" />Fijo: {formatRound(fixed.mean)}</span>
+              <span><i className="size-2.5! rounded-[3px]! bg-bar-track!" />Variable: {formatRound(variable)}</span>
+            </div>
+          </section>
+          {places.length > 0 && (
+            <section className="g-card flex-[1_1_min(420px,100%)]">
+              <h2 className="g-heading">Donde más gastas</h2>
+              <p className="g-muted m-0 pb-1.5">Sin gastos fijos, en {count} meses</p>
+              <ul className="m-0 list-none p-0">
+                {places.map((p) => (
+                  <li key={p.name} className="g-line">
+                    <span className="min-w-0 [overflow-wrap:anywhere]"><span className="font-semibold">{capital(p.name)}</span> <span className="g-muted">{p.times} {p.times === 1 ? 'vez' : 'veces'}</span></span>
+                    <span className="g-money font-semibold">{formatRound(p.total)}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+        </div>
+      )}
+    </>
   );
 };
 

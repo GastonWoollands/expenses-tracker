@@ -1,0 +1,104 @@
+/* The only place where colours, radii and type are decided. See DESIGN.md.
+   Interface: --accent and --alert. Data (bars and lines): --bar, --bar-track, --bar-over, --bar-over-track, --previous.
+   Colour mode: html.dark. Second look, black and white: html[data-visual='nothing']. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --page: #eceee9;
+  --surface: #fbfcfa;
+  --ink: #222724;
+  --muted: #59615c;
+  --line: #d6dad3;
+  --accent: #1d4ba6;
+  --accent-soft: #dae2f1;
+  --on-accent: #ffffff;
+  --previous: #98a19b;
+  --alert: #8c1c36;
+  --alert-soft: #f3dde2;
+  --bar: #1d4ba6;
+  --bar-track: #dae2f1;
+  --bar-over: #9b2242;
+  --bar-over-track: #f3dde2;
+  --radius-card: 16px;
+  --radius-control: 12px;
+  color-scheme: light;
+}
+
+html.dark {
+  --page: #151816;
+  --surface: #1d211f;
+  --ink: #edf0eb;
+  --muted: #a6afa9;
+  --line: #353b38;
+  --accent: #5b8be4;
+  --accent-soft: #243049;
+  --on-accent: #0d1420;
+  --previous: #7b857f;
+  --alert: #e0637a;
+  --alert-soft: #3a1a23;
+  --bar: #5082dc;
+  --bar-track: #243049;
+  --bar-over: #ad2c47;
+  --bar-over-track: #3a1a23;
+  color-scheme: dark;
+}
+
+html[data-visual='nothing'] {
+  --page: #f2f2f2;
+  --surface: #ffffff;
+  --ink: #0a0a0a;
+  --muted: #595959;
+  --line: #d9d9d9;
+  --accent: #171717;
+  --accent-soft: #e2e2e2;
+  --on-accent: #ffffff;
+  --previous: #9b9b9b;
+  --alert: #0a0a0a;
+  --alert-soft: #c4c4c4;
+  --bar: #171717;
+  --bar-track: #e2e2e2;
+  --bar-over: #0a0a0a;
+  --bar-over-track: #c4c4c4;
+  --radius-card: 2px;
+  --radius-control: 2px;
+}
+
+html.dark[data-visual='nothing'] {
+  --page: #0a0a0a;
+  --surface: #151515;
+  --ink: #fafafa;
+  --muted: #a3a3a3;
+  --line: #333333;
+  --accent: #fafafa;
+  --accent-soft: #333333;
+  --on-accent: #0a0a0a;
+  --previous: #7a7a7a;
+  --alert: #fafafa;
+  --alert-soft: #595959;
+  --bar: #fafafa;
+  --bar-track: #333333;
+  --bar-over: #fafafa;
+  --bar-over-track: #595959;
+}
+
+/* Tailwind's own palette is switched off: `bg-blue-600` does not exist here. */
+@theme inline {
+  --color-*: initial;
+  --color-page: var(--page);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-previous: var(--previous);
+  --color-alert: var(--alert);
+  --color-alert-soft: var(--alert-soft);
+  --color-bar: var(--bar);
+  --color-bar-track: var(--bar-track);
+}
+
+@theme {
+  --font-sans: 'Figtree Variable', system-ui, sans-serif;
+}

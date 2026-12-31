@@ -157,7 +157,9 @@ test('a check that answers late never undoes what is on screen', async () => {
 test('a connected person can reach the page to change number', async () => {
   fake.api.getWhatsAppStatus.mockResolvedValue(status(true));
   await open('/dashboard');
-  fireEvent.click(screen.getAllByText('WhatsApp')[0]);
+  fireEvent.click(screen.getByLabelText('Cuenta'));
+  await settle();
+  fireEvent.click(screen.getByText('WhatsApp'));
   await settle();
   expect(screen.getByText('Conectar otro número')).toBeInTheDocument();
 });

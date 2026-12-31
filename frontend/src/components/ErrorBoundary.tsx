@@ -32,13 +32,13 @@ class ErrorBoundary extends Component<Props, State> {
   render() {
     if (this.state.hasError) {
       return this.props.fallback || (
-        <div style={{ padding: '20px', textAlign: 'center' }}>
-          <h2>Something went wrong</h2>
-          <p>{this.state.error?.message || 'An unexpected error occurred'}</p>
-          <button onClick={() => window.location.reload()}>
-            Reload Page
-          </button>
-        </div>
+        <section role="alert" className="g-card flex flex-col items-start gap-4">
+          <div>
+            <h2 className="g-heading">Esta pantalla ha fallado</h2>
+            <p className="g-muted m-0">Tus gastos están guardados. Vuelve a cargarla.</p>
+          </div>
+          <button type="button" className="g-button" onClick={() => window.location.reload()}>Volver a cargar</button>
+        </section>
       );
     }
 
