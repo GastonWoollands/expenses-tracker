@@ -3,8 +3,8 @@ Expense data models
 """
 
 from pydantic import BaseModel, Field
-from typing import Optional
-from datetime import datetime
+from typing import Literal, Optional
+from datetime import date, datetime
 from enum import Enum
 
 class ExpenseCategory(str, Enum):
@@ -63,7 +63,11 @@ class FixedExpenseBase(BaseModel):
     category: str = Field(..., description="Expense category name")
     amount: float = Field(..., gt=0, description="Expense amount")
     description: str = Field(..., min_length=1, max_length=500, description="Expense description/notes")
-    day_of_month: int = Field(..., ge=1, le=31, description="Day of month to apply the expense (1-31)")
+    fixed_interval: Literal["daily", "weekly", "monthly", "yearly"] = "monthly"
+    starts_on: Optional[date] = Field(None, description="First day it is recorded. The day, weekday and month come from it")
+    day_of_month: Optional[int] = Field(None, ge=1, le=31, description="Needed if there is no starts_on (monthly, yearly)")
+    day_of_week: Optional[int] = Field(None, ge=0, le=6, description="0 = Sunday. Needed if there is no starts_on (weekly)")
+    month: Optional[int] = Field(None, ge=1, le=12, description="Needed if there is no starts_on (yearly)")
     currency: str = Field(default="EUR", description="Currency code (e.g., EUR, USD)")
     is_active: bool = Field(default=True, description="Whether the fixed expense is active")
 
@@ -76,7 +80,10 @@ class FixedExpenseUpdate(BaseModel):
     category: Optional[str] = None
     amount: Optional[float] = Field(None, gt=0)
     description: Optional[str] = Field(None, min_length=1, max_length=500)
+    fixed_interval: Optional[Literal["daily", "weekly", "monthly", "yearly"]] = None
     day_of_month: Optional[int] = Field(None, ge=1, le=31)
+    day_of_week: Optional[int] = Field(None, ge=0, le=6)
+    month: Optional[int] = Field(None, ge=1, le=12)
     currency: Optional[str] = None
     is_active: Optional[bool] = None
 

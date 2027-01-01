@@ -883,6 +883,7 @@ class ExpenseService:
             """
             SELECT id FROM categories
             WHERE name = $1 AND (user_id = $2 OR user_id IS NULL)
+            ORDER BY user_id NULLS LAST, created_at, id
             LIMIT 1
             """,
             category_name,

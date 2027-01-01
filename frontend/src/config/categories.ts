@@ -93,3 +93,19 @@ export function getCategoryKeyFromName(name: string): string {
 }
 
 
+
+
+/** How each category is shown. Same words as the bot: backend_py/utils/spanish.py. */
+const SPANISH: Record<string, string> = {
+  Food: 'Comida', Subscription: 'Suscripciones', Transport: 'Transporte', Housing: 'Vivienda',
+  Services: 'Servicios', Health: 'Salud', Education: 'Educación', Technology: 'Tecnología',
+  Shopping: 'Compras', Travel: 'Viajes', 'Bar and restaurant': 'Bares y restaurantes',
+  Hobby: 'Ocio y aficiones', Other: 'Otros', 'Personal Care': 'Cuidado personal', Insurance: 'Seguros',
+  Banking: 'Banco', 'Vehicle Maintenance': 'Mantenimiento del coche', 'Home Improvement': 'Hogar',
+  Entertainment: 'Entretenimiento', Business: 'Trabajo', Family: 'Familia', Medical: 'Médico',
+  Fitness: 'Deporte', Legal: 'Legal', Emergency: 'Emergencias', Fees: 'Comisiones',
+  Memberships: 'Cuotas de socio', Uncategorized: 'Sin categoría',
+};
+
+/** The name to show for a category. The stored one, in English, is what the API understands. */
+export const categoryName = (stored: string): string => SPANISH[stored] ?? stored;

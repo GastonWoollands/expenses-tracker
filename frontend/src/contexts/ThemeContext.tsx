@@ -27,11 +27,12 @@ function getSystemPrefersDark(): boolean {
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
+/** The bar of the phone. Same values as --page in tokens.css. */
 function themeColorForMeta(resolved: 'light' | 'dark', visual: VisualTheme): string {
   if (visual === 'nothing') {
-    return resolved === 'dark' ? '#0a0a0a' : '#fafafa';
+    return resolved === 'dark' ? '#0a0a0a' : '#f2f2f2';
   }
-  return resolved === 'dark' ? '#0f172a' : '#f8fafc';
+  return resolved === 'dark' ? '#151816' : '#eceee9';
 }
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -47,12 +48,14 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return stored === 'nothing' ? 'nothing' : 'default';
   });
 
-  const resolvedTheme = useMemo<'light' | 'dark'>(() => {
-    if (theme === 'system') {
-      return getSystemPrefersDark() ? 'dark' : 'light';
-    }
-    return theme;
-  }, [theme]);
+  const [systemDark, setSystemDark] = useState(getSystemPrefersDark);
+  useEffect(() => {
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const follow = () => setSystemDark(getSystemPrefersDark());
+    media?.addEventListener('change', follow);
+    return () => media?.removeEventListener('change', follow);
+  }, []);
+  const resolvedTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme;
 
   useEffect(() => {
     if (typeof document === 'undefined') return;
@@ -70,13 +73,8 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       html.removeAttribute('data-visual');
     }
 
-    void html.offsetHeight;
-
     const themeColor = themeColorForMeta(resolvedTheme, visualTheme);
-    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
-    if (themeColorMeta) {
-      themeColorMeta.setAttribute('content', themeColor);
-    }
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeColor);
   }, [resolvedTheme, visualTheme]);
 
   const setTheme = useCallback((t: Theme) => {

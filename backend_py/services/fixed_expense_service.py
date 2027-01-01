@@ -5,13 +5,25 @@ Fixed expense service for managing recurring expenses
 from typing import List, Optional, Dict, Any
 from config.settings import local_now
 from database.neon_client import get_neon
-from services.recurrence import due_dates
+from services.recurrence import due_dates, upcoming
 from datetime import date, timedelta
 import uuid
 import logging
 import calendar
 
 logger = logging.getLogger(__name__)
+
+def check_schedule(interval: str, day_of_month: Optional[int], day_of_week: Optional[int], month: Optional[int]) -> None:
+    """A template without the day its interval needs would never be recorded, and nobody would know."""
+    if interval not in ("daily", "weekly", "monthly", "yearly"):
+        raise ValueError("fixed_interval must be one of: daily, weekly, monthly, yearly")
+    if interval in ("monthly", "yearly") and not 1 <= (day_of_month or 0) <= 31:
+        raise ValueError("day_of_month must be between 1 and 31 for monthly/yearly intervals")
+    if interval == "weekly" and (day_of_week is None or not 0 <= day_of_week <= 6):
+        raise ValueError("day_of_week must be between 0 (Sunday) and 6 (Saturday) for weekly interval")
+    if interval == "yearly" and not 1 <= (month or 0) <= 12:
+        raise ValueError("month must be between 1 and 12 for yearly intervals")
+
 
 class FixedExpenseService:
     """Service for managing fixed/recurring expenses"""
@@ -34,6 +46,11 @@ class FixedExpenseService:
                 fe.currency,
                 fe.created_at,
                 fe.updated_at,
+                fe.fixed_month,
+                fe.starts_on,
+                fe.ends_on,
+                fe.applied_through,
+                (SELECT max(recurring_date) FROM transactions WHERE recurring_id = fe.id) as last_recorded,
                 c.id as category_id,
                 c.name as category_name
             FROM fixed_expenses fe
@@ -52,8 +69,10 @@ class FixedExpenseService:
         
         results = await self.neon.fetch(query, user_id)
         fixed_expenses = []
+        today = local_now().date()
         
         for row in results:
+            days = upcoming(row, today)
             fixed_expenses.append({
                 "id": str(row["id"]),
                 "user_id": str(row["user_id"]),
@@ -64,10 +83,14 @@ class FixedExpenseService:
                 "fixed_interval": row.get("fixed_interval", "monthly"),
                 "day_of_month": row.get("fixed_day_of_month"),
                 "day_of_week": row.get("fixed_day_of_week"),
+                "month": row.get("fixed_month"),
+                "starts_on": row.get("starts_on"),
                 "is_active": row.get("is_active", True),
                 "currency": row.get("currency", "EUR"),
                 "created_at": row.get("created_at"),
-                "updated_at": row.get("updated_at")
+                "updated_at": row.get("updated_at"),
+                "next_due": days[0] if days else None,
+                "due_this_month": [day for day in days if (day.year, day.month) <= (today.year, today.month)],
             })
         
         return fixed_expenses
@@ -83,6 +106,7 @@ class FixedExpenseService:
                 fe.fixed_interval,
                 fe.fixed_day_of_month,
                 fe.fixed_day_of_week,
+                fe.fixed_month,
                 fe.is_active,
                 fe.currency,
                 fe.created_at,
@@ -107,6 +131,7 @@ class FixedExpenseService:
                 "fixed_interval": result.get("fixed_interval", "monthly"),
                 "day_of_month": result.get("fixed_day_of_month"),
                 "day_of_week": result.get("fixed_day_of_week"),
+                "month": result.get("fixed_month"),
                 "is_active": result.get("is_active", True),
                 "currency": result.get("currency", "EUR"),
                 "created_at": result.get("created_at"),
@@ -116,35 +141,28 @@ class FixedExpenseService:
     
     async def create_fixed_expense(self, fixed_expense_data: Dict[str, Any], user_id: str) -> Dict[str, Any]:
         """Create a new fixed expense"""
+        # Get currency (default to EUR)
+        currency_code = fixed_expense_data.get("currency", "EUR")
+        
+        fixed_interval = fixed_expense_data.get("fixed_interval") or "monthly"
+        day_of_month = fixed_expense_data.get("day_of_month")
+        day_of_week = fixed_expense_data.get("day_of_week")
+        fixed_month = fixed_expense_data.get("month")
+        today = local_now().date()
+        starts_on = fixed_expense_data.get("starts_on")
+        if starts_on:
+            if starts_on < today - timedelta(days=366):
+                raise ValueError("starts_on must be within the last year")
+            day_of_month = day_of_month or starts_on.day
+            day_of_week = (starts_on.weekday() + 1) % 7 if day_of_week is None else day_of_week
+            fixed_month = fixed_month or starts_on.month
+        check_schedule(fixed_interval, day_of_month, day_of_week, fixed_month)
+        
         # Get or create category
         category_id = await self._get_or_create_category(
             fixed_expense_data.get("category") or fixed_expense_data.get("category_name"),
             user_id
         )
-        
-        # Get currency (default to EUR)
-        currency_code = fixed_expense_data.get("currency", "EUR")
-        
-        # Get fixed_interval (default to monthly)
-        fixed_interval = fixed_expense_data.get("fixed_interval", "monthly")
-        if fixed_interval not in ['daily', 'weekly', 'monthly', 'yearly']:
-            raise ValueError("fixed_interval must be one of: daily, weekly, monthly, yearly")
-        
-        # Validate and get day_of_month (required for monthly/yearly)
-        day_of_month = fixed_expense_data.get("day_of_month")
-        if fixed_interval in ['monthly', 'yearly']:
-            if not day_of_month or day_of_month < 1 or day_of_month > 31:
-                raise ValueError("day_of_month must be between 1 and 31 for monthly/yearly intervals")
-        
-        # Validate and get day_of_week (required for weekly)
-        day_of_week = fixed_expense_data.get("day_of_week")
-        if fixed_interval == 'weekly':
-            if day_of_week is None or day_of_week < 0 or day_of_week > 6:
-                raise ValueError("day_of_week must be between 0 (Sunday) and 6 (Saturday) for weekly interval")
-        
-        fixed_month = fixed_expense_data.get("month")
-        if fixed_interval == 'yearly' and (not fixed_month or not 1 <= fixed_month <= 12):
-            raise ValueError("month must be between 1 and 12 for yearly intervals")
         
         # Create fixed expense template
         fixed_expense_id = str(uuid.uuid4())
@@ -153,9 +171,9 @@ class FixedExpenseService:
             INSERT INTO fixed_expenses (
                 id, user_id, category_id, amount, currency, description,
                 fixed_interval, fixed_day_of_month, fixed_day_of_week, is_active,
-                fixed_month, applied_through, created_at, updated_at
+                fixed_month, applied_through, starts_on, created_at, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW(), NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW())
             RETURNING *
         """
         
@@ -172,8 +190,9 @@ class FixedExpenseService:
             day_of_week if fixed_interval == 'weekly' else None,
             fixed_expense_data.get("is_active", True),
             fixed_month if fixed_interval == 'yearly' else None,
-            # The current month counts from its first day.
-            local_now().date().replace(day=1) - timedelta(days=1)
+            # Without a first day, the current month counts whole.
+            (starts_on or today.replace(day=1)) - timedelta(days=1),
+            starts_on
         )
         
         if result:
@@ -191,6 +210,7 @@ class FixedExpenseService:
                 "fixed_interval": result.get("fixed_interval", "monthly"),
                 "day_of_month": result.get("fixed_day_of_month"),
                 "day_of_week": result.get("fixed_day_of_week"),
+                "month": result.get("fixed_month"),
                 "is_active": result.get("is_active", True),
                 "currency": currency_code,
                 "created_at": result.get("created_at"),
@@ -200,6 +220,13 @@ class FixedExpenseService:
     
     async def update_fixed_expense(self, fixed_expense_id: str, fixed_expense_data: Dict[str, Any], user_id: str) -> Optional[Dict[str, Any]]:
         """Update an existing fixed expense"""
+        schedule = ("fixed_interval", "day_of_month", "day_of_week", "month")
+        if any(key in fixed_expense_data for key in schedule):
+            current = await self.get_fixed_expense(fixed_expense_id, user_id)
+            if not current:
+                return None
+            check_schedule(*({**current, **fixed_expense_data}[key] for key in schedule))
+        
         updates = []
         values = []
         param_index = 1
@@ -214,29 +241,12 @@ class FixedExpenseService:
             values.append(fixed_expense_data["description"])
             param_index += 1
         
-        if "fixed_interval" in fixed_expense_data:
-            fixed_interval = fixed_expense_data["fixed_interval"]
-            if fixed_interval not in ['daily', 'weekly', 'monthly', 'yearly']:
-                raise ValueError("fixed_interval must be one of: daily, weekly, monthly, yearly")
-            updates.append(f"fixed_interval = ${param_index}")
-            values.append(fixed_interval)
-            param_index += 1
-        
-        if "day_of_month" in fixed_expense_data:
-            day_of_month = fixed_expense_data["day_of_month"]
-            if day_of_month is not None and (day_of_month < 1 or day_of_month > 31):
-                raise ValueError("day_of_month must be between 1 and 31")
-            updates.append(f"fixed_day_of_month = ${param_index}")
-            values.append(day_of_month)
-            param_index += 1
-        
-        if "day_of_week" in fixed_expense_data:
-            day_of_week = fixed_expense_data["day_of_week"]
-            if day_of_week is not None and (day_of_week < 0 or day_of_week > 6):
-                raise ValueError("day_of_week must be between 0 (Sunday) and 6 (Saturday)")
-            updates.append(f"fixed_day_of_week = ${param_index}")
-            values.append(day_of_week)
-            param_index += 1
+        for key, column in (("fixed_interval", "fixed_interval"), ("day_of_month", "fixed_day_of_month"),
+                            ("day_of_week", "fixed_day_of_week"), ("month", "fixed_month")):
+            if key in fixed_expense_data:
+                updates.append(f"{column} = ${param_index}")
+                values.append(fixed_expense_data[key])
+                param_index += 1
         
         if "is_active" in fixed_expense_data:
             updates.append(f"is_active = ${param_index}")
@@ -413,6 +423,7 @@ class FixedExpenseService:
             """
             SELECT id FROM categories
             WHERE name = $1 AND (user_id = $2 OR user_id IS NULL)
+            ORDER BY user_id NULLS LAST, created_at, id
             LIMIT 1
             """,
             category_name,

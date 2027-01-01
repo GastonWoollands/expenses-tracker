@@ -36,13 +36,18 @@ export const signInWithGoogle = async (): Promise<void> => {
   await signInWithPopup(auth, google)
 }
 
+const reason = (error: unknown): AuthError => {
+  const { code, message } = (error ?? {}) as Partial<AuthError>
+  return { code: code || 'unknown', message: message || 'An error occurred' }
+}
+
 export const signIn = async (email: string, password: string): Promise<{ user: User | null; error: AuthError | null }> => {
   try {
     const userCredential = await signInWithEmailAndPassword(auth, email, password)
     return { user: userCredential.user, error: null }
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error signing in:', error)
-    return { user: null, error: { code: error.code || 'unknown', message: error.message || 'An error occurred' } }
+    return { user: null, error: reason(error) }
   }
 }
 
@@ -50,9 +55,9 @@ export const logout = async (): Promise<{ error: AuthError | null }> => {
   try {
     await signOut(auth)
     return { error: null }
-  } catch (error: any) {
+  } catch (error) {
     console.error('Error signing out:', error)
-    return { error: { code: error.code || 'unknown', message: error.message || 'An error occurred' } }
+    return { error: reason(error) }
   }
 }
 

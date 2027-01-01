@@ -19,9 +19,9 @@ const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({ size = 'md', className 
   return (
     <div className={`flex justify-center items-center ${className}`}>
       <div
-        className={`animate-spin rounded-full border-2 border-border-strong border-t-accent ${sizeClasses[size]}`}
+        className={`animate-spin rounded-full border-2 border-line border-t-accent ${sizeClasses[size]}`}
         role="status"
-        aria-label="Loading"
+        aria-label="Cargando"
       />
     </div>
   );

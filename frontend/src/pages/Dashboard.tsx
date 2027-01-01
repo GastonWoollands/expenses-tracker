@@ -1,549 +1,196 @@
-/**
- * Dashboard:
- * Mobile-first design with progressive disclosure and theme tokens
- */
-
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ResponsiveContainer, Heading, DataTable, CategoryBar, EditExpenseModal, Toast, Button } from '../components';
-import ExpenseChat from '../components/ui/ExpenseChat';
-import DashboardSkeleton from '../components/ui/DashboardSkeleton';
-import type { Column, SortDirection } from '../components/ui/DataTable';
-import { useCurrentMonthExpenses, useExpenseSummary, useMonthlyTotals, useExpenses } from '../hooks/useDashboardData';
-import { formatCurrency, formatDateShort, getCurrentMonthName, getCurrentYear, calculatePercentage, sortByKey, getPreviousMonth, calculateTrendPercentage } from '../utils/formatters';
-import { TrendingUp, TrendingDown, Edit2, Trash2, Plus } from 'lucide-react';
-import type { Expense, ExpenseUpdate } from '../services/api';
-import { apiService } from '../services/api';
-import { startOfMonth, endOfMonth } from 'date-fns';
-import { formatDateForAPI } from '../utils/analytics';
+import { Bar } from '../components/Bar';
+import { PaceChart } from '../components/PaceChart';
+import { Failed, Loading } from '../components/Status';
+import { changes, cumulative, dayNumber, isOver, limits, stillDue, sum } from '../data/month';
+import type { Limit } from '../data/month';
+import { useBudgets, useFixedExpenses, useMonthExpenses, useYearTotals } from '../data/queries';
+import { addMonths, capital, currentMonth, daysIn, formatCurrency, formatRound, monthName, shortDay, today } from '../utils/formatters';
 
-/** Same scroll viewport for Spending by category vs Monthly totals (aligned UI). */
-const DASHBOARD_COMPARE_PANEL_OUTER =
-  'flex h-[max(10rem,min(28rem,50svh))] flex-col overflow-hidden rounded-[var(--radius-card)] border border-border bg-surface-raised shadow-[var(--shadow-card)]';
-const DASHBOARD_COMPARE_PANEL_INNER =
-  'min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3';
+const LimitRow: React.FC<{ row: Limit }> = ({ row }) => (
+  <div className="flex flex-col gap-1.5">
+    <div className="flex justify-between gap-3">
+      <span className="font-medium">{row.name}</span>
+      {isOver(row)
+        ? <span className="g-money g-alert font-semibold">{formatRound(row.spent - row.limit)} de más</span>
+        : <span className="g-money"><strong className="font-semibold">{formatRound(row.limit - row.spent)}</strong> <span className="g-muted">libres</span></span>}
+    </div>
+    <Bar spent={row.spent} limit={row.limit} over={isOver(row)} />
+    <div className="g-note">{formatRound(row.spent)} de {formatRound(row.limit)}</div>
+  </div>
+);
+
+/** What the numbers say, in one sentence. */
+function limitsTitle(rows: Limit[]): string {
+  const over = rows.filter(isOver);
+  if (over.length === 1) return `${over[0].name}: ${formatRound(over[0].spent - over[0].limit)} por encima del límite`;
+  if (over.length > 1) return `${over.length} categorías por encima de su límite`;
+  return 'Todo dentro del presupuesto';
+}
 
 const Dashboard: React.FC = () => {
-  const { expenses: currentMonthExpenses, loading: expensesLoading, error: expensesError, refetch: refetchCurrentMonth } = useCurrentMonthExpenses();
-  const { summary, loading: summaryLoading } = useExpenseSummary();
-  const { monthlyTotals, loading: totalsLoading } = useMonthlyTotals();
-  const { refetch: refetchAllExpenses } = useExpenses();
+  const month = currentMonth();
+  const previous = addMonths(month, -1);
+  const day = Number(today().slice(8));
+  const days = daysIn(month);
+  const [asTable, setAsTable] = useState(false);
 
-  const [sortKey, setSortKey] = useState<keyof Expense | undefined>(undefined);
-  const [sortDirection, setSortDirection] = useState<SortDirection>(null);
-  const [editingExpense, setEditingExpense] = useState<Expense | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<Expense | null>(null);
-  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'warning' } | null>(null);
+  const expensesQuery = useMonthExpenses(month);
+  const previousQuery = useMonthExpenses(previous);
+  const budgetsQuery = useBudgets();
+  const fixedQuery = useFixedExpenses();
+  const yearQuery = useYearTotals(month);
+  const queries = [expensesQuery, previousQuery, budgetsQuery, fixedQuery, yearQuery];
 
-  const [fixedVsVariable, setFixedVsVariable] = useState<{
-    fixed: { amount: number; count: number; percentage: number };
-    variable: { amount: number; count: number; percentage: number };
-  } | null>(null);
-  const [fixedVsVariableLoading, setFixedVsVariableLoading] = useState(true);
-
-  const currentMonthRange = useMemo(() => {
-    const now = new Date();
-    return {
-      startDate: startOfMonth(now),
-      endDate: endOfMonth(now),
-    };
-  }, []);
-
-  useEffect(() => {
-    const fetchFixedVsVariable = async () => {
-      try {
-        setFixedVsVariableLoading(true);
-        const data = await apiService.getFixedVsVariableComparison(
-          formatDateForAPI(currentMonthRange.startDate),
-          formatDateForAPI(currentMonthRange.endDate),
-        );
-        setFixedVsVariable(data);
-      } catch (error) {
-        console.error('Error fetching fixed vs variable data:', error);
-        setFixedVsVariable(null);
-      } finally {
-        setFixedVsVariableLoading(false);
-      }
-    };
-
-    fetchFixedVsVariable();
-  }, [currentMonthRange]);
-
-  useEffect(() => {
-    if (!pendingDelete) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPendingDelete(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [pendingDelete]);
-
-  const handleSort = (key: keyof Expense, direction: SortDirection) => {
-    setSortKey(direction ? key : undefined);
-    setSortDirection(direction);
-  };
-
-  const handleEdit = (expense: Expense) => {
-    setEditingExpense(expense);
-  };
-
-  const executePendingDelete = useCallback(async () => {
-    if (!pendingDelete) return;
-    const expense = pendingDelete;
-    try {
-      await apiService.deleteExpense(expense.id);
-      await Promise.all([refetchCurrentMonth().catch(() => {}), refetchAllExpenses().catch(() => {})]);
-      setPendingDelete(null);
-      setToast({ message: 'Expense deleted successfully', type: 'success' });
-    } catch (error: unknown) {
-      console.error('Error deleting expense:', error);
-      const message = error instanceof Error ? error.message : 'Failed to delete expense. Please try again.';
-      setToast({ message, type: 'error' });
-    }
-  }, [pendingDelete, refetchCurrentMonth, refetchAllExpenses]);
-
-  const handleDeleteRequest = (expense: Expense) => {
-    setPendingDelete(expense);
-  };
-
-  const handleSaveEdit = async (id: string, updates: ExpenseUpdate) => {
-    try {
-      await apiService.updateExpense(id, updates);
-      await Promise.all([refetchCurrentMonth().catch(() => {}), refetchAllExpenses().catch(() => {})]);
-      setEditingExpense(null);
-      setToast({ message: 'Expense updated successfully', type: 'success' });
-    } catch (error: unknown) {
-      console.error('Error updating expense:', error);
-      const message = error instanceof Error ? error.message : 'Failed to update expense. Please try again.';
-      setToast({ message, type: 'error' });
-      throw error;
-    }
-  };
-
-  const sortedExpenses = sortKey && sortDirection ? sortByKey(currentMonthExpenses, sortKey, sortDirection) : currentMonthExpenses;
-
-  const currentMonthTotal = summary.totalAmount;
-  const previousMonthInfo = getPreviousMonth();
-
-  const previousMonthData = monthlyTotals.find(
-    (item) => item.year === previousMonthInfo.year && item.month === previousMonthInfo.monthName,
-  );
-
-  let comparisonData = previousMonthData;
-  if (!previousMonthData && monthlyTotals.length > 0) {
-    const currentMonthName = new Date().toLocaleDateString('en-US', { month: 'short' });
-    const currentYear = new Date().getFullYear();
-    comparisonData = monthlyTotals.find((item) => !(item.month === currentMonthName && item.year === currentYear));
+  if (queries.some((q) => q.isError && !q.data)) {
+    return <Failed what="tu mes" retry={() => queries.filter((q) => q.isError).forEach((q) => q.refetch())} />;
   }
+  if (!expensesQuery.data || !previousQuery.data || !budgetsQuery.data || !fixedQuery.data || !yearQuery.data) return <Loading />;
 
-  const previousMonthTotal = comparisonData?.total || 0;
-  const trendPercentage = calculateTrendPercentage(currentMonthTotal, previousMonthTotal);
-  const trendVsLabel =
-    comparisonData && previousMonthTotal > 0 ? `vs ${comparisonData.month} ${comparisonData.year}` : '';
+  const expenses = expensesQuery.data.filter((e) => dayNumber(e) <= day);
+  const spent = sum(expenses);
+  const rows = limits(expenses, budgetsQuery.data);
+  const budget = rows.reduce((total, row) => total + row.limit, 0);
+  const due = stillDue(fixedQuery.data, expensesQuery.data.filter((e) => dayNumber(e) > day));
+  const dueTotal = (due ?? []).reduce((total, d) => total + d.amount, 0);
+  const left = budget - spent - dueTotal;
+  const daysLeft = days - day;
 
-  const monthlyTotalsHint = useMemo(() => {
-    if (monthlyTotals.length === 0) return 'No history yet';
-    const latest = monthlyTotals[0];
-    return `${monthlyTotals.length} ${monthlyTotals.length === 1 ? 'month' : 'months'} · Latest: ${formatCurrency(latest.total)} (${latest.month} ${latest.year})`;
-  }, [monthlyTotals]);
+  const names = { now: capital(monthName(month)), before: capital(monthName(previous)) };
+  const pace = cumulative(expenses, day);
+  const paceBefore = cumulative(previousQuery.data, daysIn(previous));
+  const sameDay = previousQuery.data.filter((e) => dayNumber(e) <= day);
+  const difference = Math.round(spent - sum(sameDay));
+  const moved = changes(expenses, sameDay);
+  const tableDays = [...new Set([1, 5, 10, 15, 20, 25, days, day])].filter((d) => d <= Math.max(day, daysIn(previous))).sort((a, b) => a - b);
 
-  const expenseColumns: Column<Expense>[] = [
-      {
-        key: 'date',
-        label: 'Date',
-        sortable: true,
-        render: (value: unknown) => formatDateShort(String(value)),
-        className: 'w-20 sm:w-24',
-      },
-      {
-        key: 'description',
-        label: 'Description',
-        sortable: true,
-        className: 'min-w-0 flex-1',
-      },
-      {
-        key: 'category',
-        label: 'Category',
-        sortable: true,
-        render: (value: unknown) => (
-          <span className="text-xs font-light text-fg-muted">{String(value)}</span>
-        ),
-        className: 'w-24 sm:w-28',
-        mobileHidden: true,
-      },
-      {
-        key: 'is_fixed' as keyof Expense,
-        label: 'Type',
-        sortable: true,
-        render: (_value: unknown, item: Expense) => (
-          <span
-            className={`inline-flex items-center px-2 py-0.5 rounded-[var(--radius-control)] text-xs font-light ${
-              item.is_fixed ? 'bg-surface-muted text-fg' : 'bg-accent-soft text-accent dark:bg-accent/15'
-            }`}
-          >
-            {item.is_fixed ? 'Fixed' : 'Variable'}
-          </span>
-        ),
-        className: 'w-20 sm:w-24',
-        mobileHidden: true,
-      },
-      {
-        key: 'amount',
-        label: 'Amount',
-        sortable: true,
-        render: (value: unknown, expense: Expense) => (
-          <span className="font-light text-fg">{formatCurrency(Number(value), expense.currency)}</span>
-        ),
-        className: 'text-right w-20 sm:w-24',
-      },
-      {
-        key: 'id' as keyof Expense,
-        label: 'Actions',
-        sortable: false,
-        render: (_value: unknown, item: Expense) => (
-          <div className="flex items-center gap-2 justify-end">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                handleEdit(item);
-              }}
-              className="p-1.5 text-fg-muted hover:text-accent rounded-[var(--radius-control)] hover:bg-surface-hover transition-colors"
-              title="Edit expense"
-              aria-label={`Edit ${item.description}`}
-            >
-              <Edit2 className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                handleDeleteRequest(item);
-              }}
-              className="p-1.5 text-fg-muted hover:text-red-600 dark:hover:text-red-400 rounded-[var(--radius-control)] hover:bg-surface-hover transition-colors"
-              title="Delete expense"
-              aria-label={`Delete ${item.description}`}
-            >
-              <Trash2 className="h-4 w-4" />
-            </button>
-          </div>
-        ),
-        className: 'w-24 text-right',
-      },
-    ];
-
-  const categoryData = Object.entries(summary.categoryBreakdown)
-    .map(([category, data]) => ({
-      category,
-      amount: data.amount,
-      count: data.count,
-      percentage: calculatePercentage(data.amount, summary.totalAmount),
-    }))
-    .sort((a, b) => b.amount - a.amount);
-
-  const monthlyColumns: Column<(typeof monthlyTotals)[0]>[] = [
-      {
-        key: 'month',
-        label: 'Month',
-        render: (value: unknown, item: (typeof monthlyTotals)[0]) => (
-          <div>
-            <div className="font-light text-fg">{String(value)}</div>
-            <div className="text-xs text-fg-muted font-light">{item.year}</div>
-          </div>
-        ),
-        className: 'w-20 sm:w-24',
-      },
-      {
-        key: 'total',
-        label: 'Total',
-        render: (value: unknown) => formatCurrency(Number(value)),
-        className: 'text-right font-light text-fg',
-      },
-      {
-        key: 'trend',
-        label: 'Trend',
-        render: (value: unknown) => {
-          const trend = Number(value);
-          if (trend === undefined || Number.isNaN(trend)) return '-';
-          const isPositive = trend > 0;
-          return (
-            <span
-              className={`inline-flex items-center text-sm font-light ${
-                isPositive ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'
-              }`}
-            >
-              {isPositive ? <TrendingUp className="h-4 w-4 mr-1" /> : <TrendingDown className="h-4 w-4 mr-1" />}
-              {Math.abs(trend).toFixed(1)}%
-            </span>
-          );
-        },
-        className: 'text-right w-20',
-        mobileHidden: true,
-      },
-    ];
-
-  const isLoading = expensesLoading || summaryLoading || totalsLoading || fixedVsVariableLoading;
-
-  if (isLoading) {
-    return <DashboardSkeleton />;
-  }
-
-  if (expensesError) {
-    return (
-      <ResponsiveContainer maxWidth="xl">
-        <div className="min-h-[50vh] flex items-center justify-center py-12 px-4">
-          <div
-            role="alert"
-            className="max-w-md w-full rounded-[var(--radius-card)] border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-6 text-center shadow-[var(--shadow-card)]"
-          >
-            <h3 className="text-lg font-semibold text-red-800 dark:text-red-200 mb-2">Could not load dashboard</h3>
-            <p className="text-red-700 dark:text-red-300 text-sm mb-4">{expensesError}</p>
-            <Button type="button" variant="secondary" onClick={() => window.location.reload()}>
-              Retry
-            </Button>
-          </div>
-        </div>
-      </ResponsiveContainer>
-    );
-  }
-
-  const heroTotal =
-    fixedVsVariable ? fixedVsVariable.fixed.amount + fixedVsVariable.variable.amount : summary.totalAmount;
+  const year = yearQuery.data;
+  const highest = year.reduce((best, m) => (m.total > best.total ? m : best), year[0]);
+  const monthWord = monthName(previous).split(' ')[0];
 
   return (
-    <ResponsiveContainer maxWidth="xl">
-      <div className="space-y-10 pb-8">
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div>
-            <Heading level={2}>Dashboard</Heading>
-            <p className="mt-2 text-sm text-fg-muted font-light max-w-xl">
-              Overview of your expenses and spending patterns this month.
-            </p>
-            {currentMonthExpenses.length === 0 && (
-              <div className="mt-5 max-w-md rounded-[var(--radius-card)] border border-accent-soft-border bg-accent-soft p-4 dark:bg-accent/10">
-                <p className="text-sm text-fg font-light">
-                  No expenses yet.{' '}
-                  <Link to="/expenses" className="font-medium text-accent hover:text-accent-hover underline underline-offset-2">
-                    Add your first expense
-                  </Link>{' '}
-                  to see your dashboard.
-                </p>
-              </div>
-            )}
-          </div>
-          <Link
-            to="/expenses"
-            className="inline-flex items-center justify-center gap-2 self-start rounded-[var(--radius-control)] bg-accent px-4 py-2.5 text-sm font-medium text-on-accent shadow-[var(--shadow-card)] hover:opacity-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface transition-opacity"
-          >
-            <Plus className="h-4 w-4 shrink-0" aria-hidden />
-            Add expense
-          </Link>
+    <>
+      <section className="flex flex-wrap items-end justify-between gap-x-10 gap-y-4 pb-2">
+        <div className="flex-[1_1_460px]">
+          <p className="g-muted m-0 font-medium">{names.now}, día {day} de {days}</p>
+          {budget > 0 ? (
+            <>
+              <h1 className="g-hero mt-1!">
+                {left >= 0 ? <>Te quedan <span className="g-money">{formatRound(left)}</span></> : <>Te has pasado <span className="g-money">{formatRound(-left)}</span></>}
+                <span className="max-md:hidden"> {left >= 0 ? 'hasta fin de mes' : 'este mes'}</span>
+              </h1>
+              <p className="g-muted mt-3 mb-0 max-w-[56ch] md:text-[17px]">
+                {left > 0 && daysLeft > 0 && `Unos ${formatRound(left / daysLeft)} al día. `}
+                {dueTotal > 0 && `Ya he descontado ${formatRound(dueTotal)} de gastos fijos que faltan por cobrar.`}
+              </p>
+            </>
+          ) : (
+            <>
+              <h1 className="g-hero mt-1!">Llevas <span className="g-money">{formatRound(spent)}</span></h1>
+              <p className="g-muted mt-3 mb-0 max-w-[56ch] md:text-[17px]"><Link to="/plan" className="font-semibold text-accent">Pon un límite por categoría</Link> y te diré cuánto te queda.</p>
+            </>
+          )}
         </div>
+        {budget > 0 && (
+          <dl className="m-0 flex gap-8">
+            <div><dt className="g-muted">Llevas</dt><dd className="g-money m-0 text-[26px] font-semibold tracking-tight">{formatRound(spent)}</dd></div>
+            <div><dt className="g-muted">Presupuesto</dt><dd className="g-money m-0 text-[26px] font-semibold tracking-tight">{formatRound(budget)}</dd></div>
+          </dl>
+        )}
+      </section>
 
-        {/* This month — single surfaced card */}
-        <section
-          className="rounded-[var(--radius-card)] border border-border bg-surface-raised p-6 md:p-8 shadow-[var(--shadow-card)]"
-          aria-labelledby="dashboard-month-heading"
-        >
-          <h3 id="dashboard-month-heading" className="text-base font-medium text-fg mb-6 tracking-wide">
-            {getCurrentMonthName()} {getCurrentYear()}
-          </h3>
-
-          <div className="mb-8">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <h4 className="text-xs font-normal text-fg-muted tracking-wide uppercase">Total spent this month</h4>
-              {previousMonthTotal > 0 && (
-                <div className="flex flex-col items-end gap-0.5 text-right">
-                  <span
-                    className={`inline-flex items-center text-xs font-medium px-2 py-0.5 rounded-[var(--radius-control)] ${
-                      trendPercentage > 0 ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'
-                    }`}
-                  >
-                    <span className="mr-1" aria-hidden>
-                      {trendPercentage > 0 ? '↗' : '↘'}
-                    </span>
-                    {Math.abs(trendPercentage).toFixed(1)}%
-                  </span>
-                  {trendVsLabel && (
-                    <span className="text-[11px] text-fg-muted font-light max-w-[12rem]">{trendVsLabel}</span>
-                  )}
-                </div>
-              )}
+      <div className="g-row">
+        <section className="g-card g-main">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-3">
+            <div>
+              <h2 className="g-heading">
+                {difference === 0 ? `Vas igual que en ${monthWord}` : `Vas ${formatRound(Math.abs(difference))} por ${difference < 0 ? 'debajo' : 'encima'} de ${monthWord}`}
+              </h2>
+              <p className="g-muted m-0">Gasto acumulado, día a día</p>
             </div>
-            <p className="mt-2 text-4xl font-light text-fg tracking-tight tabular-nums">{formatCurrency(heroTotal)}</p>
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="g-key"><span><i />{names.now}</span><span><i style={{ background: 'var(--previous)' }} />{names.before}</span></div>
+              <button type="button" className="g-button" onClick={() => setAsTable(!asTable)}>{asTable ? 'Ver gráfico' : 'Ver tabla'}</button>
+            </div>
           </div>
+          {asTable ? (
+            <table className="g-table">
+              <thead><tr><th scope="col">Día</th><th scope="col" className="g-end">{names.now}</th><th scope="col" className="g-end">{names.before}</th></tr></thead>
+              <tbody>
+                {tableDays.map((d) => (
+                  <tr key={d}>
+                    <th scope="row">{d}</th>
+                    <td className="g-end g-money">{d <= day ? formatRound(pace[d - 1]) : '–'}</td>
+                    <td className="g-end g-money">{d <= paceBefore.length ? formatRound(paceBefore[d - 1]) : '–'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : <PaceChart now={pace} before={paceBefore} days={Math.max(days, paceBefore.length)} budget={budget} names={names} />}
+        </section>
 
-          {fixedVsVariable && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-8 pt-2 border-t border-divider">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-normal text-fg-muted tracking-wide uppercase">Fixed expenses</h4>
-                  <span className="text-xs text-fg-muted font-light">{fixedVsVariable.fixed.percentage.toFixed(1)}%</span>
-                </div>
-                <p className="text-2xl font-light text-fg tracking-tight tabular-nums">
-                  {formatCurrency(fixedVsVariable.fixed.amount)}
-                </p>
-                <p className="text-xs text-fg-muted font-light">
-                  {fixedVsVariable.fixed.count} {fixedVsVariable.fixed.count === 1 ? 'expense' : 'expenses'}
-                </p>
+        <section className="g-card g-side flex flex-col gap-[18px]">
+          <div>
+            <h2 className="g-heading">Qué ha cambiado</h2>
+            <p className="g-muted m-0">Frente al {Math.min(day, daysIn(previous))} de {monthWord}</p>
+          </div>
+          {moved.length === 0 && <p className="g-muted m-0">Nada que destacar todavía.</p>}
+          {moved.map((c) => (
+            <div key={c.name} className="flex items-center gap-3">
+              <div className="min-w-0 flex-auto">
+                <div className="font-medium">{c.name}</div>
+                <div className="g-note">{formatRound(c.before)} → {formatRound(c.now)}</div>
               </div>
-
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-normal text-fg-muted tracking-wide uppercase">Variable expenses</h4>
-                  <span className="text-xs text-fg-muted font-light">{fixedVsVariable.variable.percentage.toFixed(1)}%</span>
+              <strong className={`g-money font-semibold ${c.now > c.before ? 'g-alert' : ''}`}>
+                {c.now > c.before ? '↑' : '↓'} {formatRound(Math.abs(c.now - c.before))} {c.now > c.before ? 'más' : 'menos'}
+              </strong>
+            </div>
+          ))}
+          {due && due.length > 0 && (
+            <div className="flex flex-col gap-2.5 border-0 border-t border-solid border-line pt-4">
+              <h2 className="g-heading">Por cobrar</h2>
+              {due.map((d) => (
+                <div key={d.id} className="flex justify-between gap-3">
+                  <span>{d.name} <span className="g-muted">· {shortDay(d.day)}</span></span>
+                  <span className="g-money">{formatCurrency(d.amount, d.currency)}</span>
                 </div>
-                <p className="text-2xl font-light text-fg tracking-tight tabular-nums">
-                  {formatCurrency(fixedVsVariable.variable.amount)}
-                </p>
-                <p className="text-xs text-fg-muted font-light">
-                  {fixedVsVariable.variable.count} {fixedVsVariable.variable.count === 1 ? 'expense' : 'expenses'}
-                </p>
-              </div>
+              ))}
             </div>
           )}
         </section>
-
-        <div className="grid grid-cols-1 gap-10 xl:grid-cols-2 xl:gap-12">
-          <section aria-labelledby="category-heading" className="flex min-w-0 flex-col gap-2">
-            <h3 id="category-heading" className="text-base font-medium text-fg tracking-wide">
-              Spending by category
-            </h3>
-            <div className="flex min-h-[3.75rem] flex-col justify-start gap-1">
-              <p className="text-xs font-light text-fg-muted leading-snug">
-                Tap a category to expand and see transactions for this month.
-              </p>
-              <p className="text-xs font-light text-fg-muted leading-snug">
-                Scroll inside the box below. Period: {getCurrentMonthName()} {getCurrentYear()}.
-              </p>
-            </div>
-            <div className={`mt-1 ${DASHBOARD_COMPARE_PANEL_OUTER}`}>
-              <div className={DASHBOARD_COMPARE_PANEL_INNER}>
-                <CategoryBar data={categoryData} expenses={currentMonthExpenses} />
-              </div>
-            </div>
-            <div className="flex min-h-[2.75rem] items-start pt-1 text-xs text-fg-muted">
-              <Link
-                to="/expenses"
-                className="text-accent underline-offset-2 hover:text-accent-hover hover:underline"
-              >
-                Manage expenses
-              </Link>{' '}
-              to add or recategorize.
-            </div>
-          </section>
-
-          <section aria-labelledby="monthly-heading" className="flex min-w-0 flex-col gap-2">
-            <h3 id="monthly-heading" className="text-base font-medium text-fg tracking-wide">
-              Monthly totals
-            </h3>
-            <div className="flex min-h-[3.75rem] flex-col justify-start gap-1">
-              <p className="text-xs font-light text-fg-muted leading-snug">{monthlyTotalsHint}</p>
-              <p className="text-xs font-light text-fg-muted leading-snug">
-                Spending trends over time. Scroll inside the box below.
-              </p>
-            </div>
-            <div className={`mt-1 ${DASHBOARD_COMPARE_PANEL_OUTER}`}>
-              <div className={DASHBOARD_COMPARE_PANEL_INNER}>
-                <DataTable data={monthlyTotals} columns={monthlyColumns} emptyMessage="No monthly data available" />
-              </div>
-            </div>
-            <div className="flex min-h-[2.75rem] items-start pt-1 text-xs text-fg-muted">
-              <Link
-                to="/analytics"
-                className="text-accent underline-offset-2 hover:text-accent-hover hover:underline"
-              >
-                Open analytics
-              </Link>{' '}
-              for charts and deeper trends.
-            </div>
-          </section>
-        </div>
-
-        <section aria-labelledby="transactions-heading">
-          <h3 id="transactions-heading" className="text-base font-medium text-fg mb-6 tracking-wide">
-            Recent transactions
-          </h3>
-          <DataTable
-            data={sortedExpenses}
-            columns={expenseColumns}
-            onSort={handleSort}
-            sortKey={sortKey}
-            sortDirection={sortDirection}
-            subtitle={`All expenses from ${getCurrentMonthName()} ${getCurrentYear()}`}
-            emptyMessage="No expenses recorded this month"
-            renderMobileActions={(item) => (
-              <>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleEdit(item);
-                  }}
-                  className="px-3 py-1.5 text-sm text-accent hover:text-accent-hover transition-colors rounded-[var(--radius-control)] hover:bg-accent-soft flex items-center gap-1.5"
-                >
-                  <Edit2 className="h-4 w-4" />
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDeleteRequest(item);
-                  }}
-                  className="px-3 py-1.5 text-sm text-red-600 hover:text-red-700 dark:text-red-400 dark:hover:text-red-300 transition-colors rounded-[var(--radius-control)] hover:bg-red-50 dark:hover:bg-red-900/20 flex items-center gap-1.5"
-                >
-                  <Trash2 className="h-4 w-4" />
-                  Delete
-                </button>
-              </>
-            )}
-          />
-        </section>
       </div>
 
-      {pendingDelete && (
-        <div
-          className="fixed inset-0 z-[100] flex items-end justify-center p-4 sm:items-center bg-black/40"
-          role="presentation"
-          onClick={() => setPendingDelete(null)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="delete-dialog-title"
-            className="w-full max-w-md rounded-[var(--radius-card)] border border-border bg-surface-raised shadow-[var(--shadow-card)] p-5"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h2 id="delete-dialog-title" className="text-base font-semibold text-fg">
-              Delete expense?
-            </h2>
-            <p className="mt-2 text-sm text-fg-muted">
-              &ldquo;<span className="text-fg font-medium">{pendingDelete.description}</span>&rdquo; will be removed. This cannot be undone.
-            </p>
-            <div className="mt-5 flex flex-col-reverse sm:flex-row gap-2 sm:justify-end">
-              <Button type="button" variant="secondary" onClick={() => setPendingDelete(null)}>
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                variant="primary"
-                className="!bg-red-600 hover:!bg-red-700 focus-visible:ring-red-500"
-                onClick={() => void executePendingDelete()}
-              >
-                Delete
-              </Button>
+      <div className="g-row">
+        {budget > 0 && (
+          <section className="g-card g-main">
+            <div className="flex items-baseline justify-between gap-4 pb-4">
+              <h2 className="g-heading">{limitsTitle(rows)}</h2>
+              <Link to="/plan" className="shrink-0 font-semibold text-accent">Ver plan</Link>
             </div>
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(250px,100%),1fr))] gap-x-8 gap-y-5">
+              {rows.filter((r) => r.limit > 0 && r.spent > 0).slice(0, 4).map((row) => <LimitRow key={row.key} row={row} />)}
+            </div>
+          </section>
+        )}
+        <section className="g-card g-side flex flex-col justify-between gap-4">
+          <div>
+            <h2 className="g-heading">Últimos 12 meses</h2>
+            <p className="g-muted m-0">{names.now} lleva {formatRound(spent)}. El más caro fue {monthName(highest.month)}</p>
           </div>
-        </div>
-      )}
-
-      <EditExpenseModal expense={editingExpense} isOpen={!!editingExpense} onClose={() => setEditingExpense(null)} onSave={handleSaveEdit} />
-
-      {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
-
-      <ExpenseChat />
-    </ResponsiveContainer>
+          <div className="g-months" role="img" aria-label={year.map((m) => `${monthName(m.month)}: ${formatRound(m.total)}`).join('. ')}>
+            {year.map((m) => (
+              <div key={m.month} title={`${capital(monthName(m.month))}: ${formatRound(m.total)}`}>
+                <i data-on={m.month === month} style={{ height: highest.total ? (m.total / highest.total) * 104 : 0 }}>
+                  {m === highest && m.total > 0 && <b>{formatRound(m.total)}</b>}
+                </i>
+                <span>{monthName(m.month).charAt(0).toUpperCase()}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+    </>
   );
 };
 

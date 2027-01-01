@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from services.recurrence import due_dates
+from services.recurrence import due_dates, upcoming
 
 
 @pytest.mark.parametrize("template, start, end, expected", [
@@ -16,3 +16,21 @@ from services.recurrence import due_dates
 ])
 def test_due_dates(template, start, end, expected):
     assert due_dates(template, date(*start), date(*end)) == [date(*d) for d in expected]
+
+
+MONTHLY = {"fixed_interval": "monthly", "fixed_day_of_month": 20, "is_active": True, "applied_through": date(2027, 1, 18)}
+
+
+@pytest.mark.parametrize("change, first", [
+    ({}, date(2027, 1, 20)),
+    # Not recorded yet because the server slept: it is still to come.
+    ({"fixed_day_of_month": 10, "applied_through": date(2027, 1, 9)}, date(2027, 1, 10)),
+    # Recorded on the 5th and then moved to the 20th: this month is done.
+    ({"last_recorded": date(2027, 1, 5)}, date(2027, 2, 20)),
+    ({"fixed_interval": "yearly", "fixed_month": 4}, date(2027, 4, 20)),
+    ({"is_active": False}, None),
+    ({"ends_on": date(2027, 1, 19)}, None),
+])
+def test_upcoming(change, first):
+    days = upcoming({**MONTHLY, **change}, date(2027, 1, 18))
+    assert (days[0] if days else None) == first

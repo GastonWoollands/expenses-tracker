@@ -15,6 +15,20 @@ def due_dates(template: Mapping[str, Any], start: date, end: date) -> List[date]
     return [day for day in days if _is_due(template, day)]
 
 
+def upcoming(template: Mapping[str, Any], today: date) -> List[date]:
+    """Days still to be recorded in the next year, late ones included. Empty if the template is paused."""
+    if not template["is_active"]:
+        return []
+    done = template.get("applied_through")
+    start = done + timedelta(days=1) if done else today.replace(day=1)
+    days = due_dates(template, start, max(start, today) + timedelta(days=366))
+    last = template.get("last_recorded")
+    if last and template["fixed_interval"] in ("monthly", "yearly"):
+        # These count once a month, even if their day was edited after being recorded.
+        days = [day for day in days if (day.year, day.month) != (last.year, last.month)]
+    return days
+
+
 def _is_due(template: Mapping[str, Any], day: date) -> bool:
     interval = template["fixed_interval"]
     if interval == "daily":
